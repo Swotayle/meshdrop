@@ -4,25 +4,46 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>MeshDrop</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <main class="container">
     <h1>MeshDrop</h1>
-    <p class="subtitle">M0 — iskelet</p>
+    <p class="subtitle">M1 — eşleşme + cihaz kaydı</p>
 
     <div class="badge-wrap">
       <div id="badge" class="badge disconnected" role="status" aria-live="polite">
         BAĞLANIYOR…
       </div>
-      <div id="info" class="info"></div>
     </div>
+
+    <section class="card" id="pair-card">
+      <h2>Eşleşme (PC ekranı)</h2>
+      <p class="muted">Telefonun kamera uygulamasıyla QR'ı okut ya da <strong>/pair</strong> adresinden 6 haneli kodu gir.</p>
+      <div id="qr" class="qr-box" aria-label="eşleşme QR kodu"></div>
+      <div class="pair-meta">
+        <div id="pair-code" class="pair-code">------</div>
+        <div id="pair-timer" class="pair-timer">—</div>
+      </div>
+      <div class="pair-actions">
+        <button id="btn-refresh" class="btn" type="button">Yenile</button>
+      </div>
+    </section>
+
+    <section class="card" id="devices-card">
+      <h2>Cihazlar</h2>
+      <ul id="device-list" class="device-list">
+        <li class="muted">Henüz cihaz yok.</li>
+      </ul>
+    </section>
 
     <footer class="footer">
       <span id="server-url"></span>
     </footer>
   </main>
 
+  <script src="vendor/qrcode.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

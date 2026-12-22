@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>MeshDrop — Eşleşme</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Eşleşme</h1>
+    <p class="subtitle">QR ile geldinse otomatik tamamlanır; yoksa kodu gir.</p>
+
+    <div id="status" class="pair-status pending">İşleniyor…</div>
+
+    <section class="card" id="manual-card" hidden>
+      <h2>6 haneli kod</h2>
+      <p class="muted">PC ekranındaki kodu gir.</p>
+      <form id="manual-form" class="pair-form">
+        <input id="code-input" class="code-input" inputmode="numeric"
+               pattern="[0-9]*" maxlength="6" placeholder="000000"
+               autocomplete="one-time-code" />
+        <input id="name-input" maxlength="40" placeholder="Cihaz adı (örn. Ali'nin telefonu)" required />
+        <button class="btn" type="submit">Eşleş</button>
+      </form>
+    </section>
+
+    <footer class="footer">MeshDrop M1 · düz HTTP (TLS yok)</footer>
+  </main>
+
+  <script src="pair.js"></script>
+</body>
+</html>

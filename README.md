@@ -36,6 +36,9 @@ Telefonun tarayıcısında sunucu konsolunda yazan adresi aç:
 http://<pc_ip>:8765
 ```
 
+> **Not:** Mobil tarayıcı adresi bazen `https://` olarak açmayı dener; o durumda
+> elle `http://` ile yaz (M1'de TLS yok, düz HTTP kullanılır).
+
 Rozet **CONNECTED** olmalı. Bağlantı koparsa istemci otomatik yeniden bağlanır (backoff'lu).
 
 ### 4. Firewall (gerekirse)

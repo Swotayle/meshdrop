@@ -5,3 +5,6 @@ __pycache__/
 certs/
 keys/
 .env
+*.db-wal
+*.db-shm
+*.db-journal
