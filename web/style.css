@@ -169,6 +169,64 @@ h2 {
 .dot.online  { background: var(--ok); }
 .dot.offline { background: var(--muted); }
 
+/* M3.0b transfer UI */
+
+.transfer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.transfer-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+#target-device {
+  flex: 1;
+  min-width: 160px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.95rem;
+}
+
+.transfer-progress-wrap {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transfer-progress-bar {
+  flex: 1;
+  height: 8px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.transfer-progress-bar::before {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--ok);
+  transition: width 0.2s ease;
+}
+
+.transfer-pct {
+  font-size: 0.85rem;
+  color: var(--muted);
+  min-width: 32px;
+  text-align: right;
+}
+
 .footer {
   position: fixed;
   bottom: 12px;

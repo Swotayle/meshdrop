@@ -121,6 +121,17 @@
       li.appendChild(btn);
       deviceList.appendChild(li);
     }
+    // M3.0b: hedef cihaz seçiciyi doldur
+    const targetSelect = document.getElementById("target-device");
+    if (targetSelect) {
+      targetSelect.innerHTML = '<option value="">— hedef cihaz seçin —</option>';
+      for (const d of devices) {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.name + (d.online ? " (çevrimiçi)" : " (çevrimdışı)");
+        targetSelect.appendChild(opt);
+      }
+    }
   }
 
   // ---------------------------------------------- pairing
@@ -251,6 +262,18 @@
         handleHandshakeComplete(msg);
       } else if (msg.type === "echo_response") {
         handleEchoResponse(msg);
+      } else if (msg.type === "offer") {
+        handleIncomingOffer(msg);
+      } else if (msg.type === "accept") {
+        handleTransferAccept(msg);
+      } else if (msg.type === "reject") {
+        handleTransferReject(msg);
+      } else if (msg.type === "chunk") {
+        handleTransferChunk(msg);
+      } else if (msg.type === "complete") {
+        handleTransferComplete(msg);
+      } else if (msg.type === "abort") {
+        handleTransferAbort(msg);
       }
     };
 
@@ -536,6 +559,155 @@
   }
 
   // ---------------------------------------------- init
+
+  // ---------------------------------------------- M3.0b File transfer
+
+  let activeTransfer = null;
+
+  function sendTransferFrame(frame, targetDeviceId) {
+    const f = { ...frame };
+    if (targetDeviceId) f.to_device_id = targetDeviceId;
+    f.from_device_id = pcIdentity();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(f));
+    }
+  }
+
+  function updateProgress(loaded, total) {
+    const bar = document.getElementById("transfer-progress");
+    const pct = document.getElementById("transfer-pct");
+    if (!bar || !pct) return;
+    const pctVal = total ? Math.round((loaded / total) * 100) : 0;
+    bar.style.width = pctVal + "%";
+    pct.textContent = pctVal + "%";
+  }
+
+  function showTransferCard(show) {
+    const card = document.getElementById("transfer-card");
+    if (!card) return;
+    card.style.display = show ? "block" : "none";
+  }
+
+  function handleIncomingOffer(msg) {
+    activeTransfer = new Transfer({
+      onSend: (m) => sendTransferFrame(m, msg.from_device_id),
+      onProgress: (loaded, total) => updateProgress(loaded, total),
+      onComplete: (result) => onTransferComplete(result),
+      onError: (err) => onTransferError(err),
+    });
+    activeTransfer.onOffer(msg);
+
+    const info = document.getElementById("transfer-info");
+    const acceptBtn = document.getElementById("transfer-accept");
+    const rejectBtn = document.getElementById("transfer-reject");
+    if (info) info.textContent = msg.file_name + " (" + Math.round(msg.file_size / 1024) + " KB) — kabul ediliyor musunuz?";
+    showTransferCard(true);
+    acceptBtn.onclick = () => {
+      activeTransfer.accept();
+      acceptBtn.disabled = true;
+      rejectBtn.disabled = true;
+    };
+    rejectBtn.onclick = () => {
+      activeTransfer.reject("user_rejected");
+      showTransferCard(false);
+      activeTransfer = null;
+    };
+  }
+
+  function handleTransferAccept(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "send") return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    activeTransfer.state = Transfer.STATE_TRANSFERRING;
+    activeTransfer.sendAll();
+  }
+
+  function handleTransferReject(msg) {
+    if (!activeTransfer) return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    onTransferError(new Error(msg.reason || "reddedildi"));
+    showTransferCard(false);
+    activeTransfer = null;
+  }
+
+  function handleTransferChunk(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "recv") return;
+    activeTransfer.onChunk(msg);
+  }
+
+  function handleTransferComplete(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "recv") return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    const result = activeTransfer.onComplete(msg);
+    if (result) onTransferComplete(result);
+  }
+
+  function handleTransferAbort(msg) {
+    if (!activeTransfer) return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    onTransferError(new Error(msg.reason || "peer aborted"));
+    showTransferCard(false);
+    activeTransfer = null;
+  }
+
+  function onTransferComplete(result) {
+    showTransferCard(false);
+    const blob = new Blob([result.data], { type: activeTransfer ? activeTransfer.mime_type : "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = result.file_name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    alert("Transfer tamamlandı: " + result.file_name);
+    activeTransfer = null;
+  }
+
+  function onTransferError(err) {
+    showTransferCard(false);
+    alert("Transfer hatası: " + err.message);
+    activeTransfer = null;
+  }
+
+  async function sendFile(file, targetDeviceId) {
+    const ab = await file.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    const fileObj = {
+      data: bytes,
+      name: file.name,
+      mimeType: file.type || "application/octet-stream",
+    };
+    activeTransfer = new Transfer({
+      onSend: (m) => sendTransferFrame(m, targetDeviceId),
+      onProgress: (loaded, total) => updateProgress(loaded, total),
+      onComplete: (result) => onTransferComplete(result),
+      onError: (err) => onTransferError(err),
+    });
+    activeTransfer.sendOffer(fileObj);
+    showTransferCard(true);
+    const info = document.getElementById("transfer-info");
+    if (info) info.textContent = file.name + " gönderiliyor...";
+  }
+
+  // M3.0b: dosya gönder butonu
+  const fileInput = document.getElementById("file-input");
+  const btnSendFile = document.getElementById("btn-send-file");
+  if (btnSendFile) {
+    btnSendFile.addEventListener("click", async () => {
+      if (!fileInput || !fileInput.files.length) {
+        alert("Bir dosya seçin.");
+        return;
+      }
+      const targetSelect = document.getElementById("target-device");
+      const targetId = targetSelect ? targetSelect.value : "";
+      if (!targetId) {
+        alert("Bir hedef cihaz seçin.");
+        return;
+      }
+      await sendFile(fileInput.files[0], targetId);
+    });
+  }
 
   refreshPairing();
   loadDevices();

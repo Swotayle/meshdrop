@@ -76,5 +76,21 @@ class Hub:
         self.remove(conn.websocket)
         return True
 
+    async def send_to_device(self, device_id: str, payload: dict) -> int:
+        """Relay a JSON frame to all connections of `device_id`. Returns recipient count."""
+        sent = 0
+        dead: list = []
+        for ws, c in self._conns.items():
+            if c.device_id != device_id:
+                continue
+            try:
+                await c.send(payload)
+                sent += 1
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.remove(ws)
+        return sent
+
 
 hub = Hub()

@@ -2,6 +2,7 @@ import base64
 import json
 import socket
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,6 +131,9 @@ class HandshakeState:
 # Map device_id -> HandshakeState
 _handshakes: dict[str, HandshakeState] = {}
 
+# In-memory transfer registry (M3.0b): transfer_id -> {transfer_id, file_name, file_size, status, from_device_id, to_device_id, ts}
+_transfers: dict[str, dict] = {}
+
 
 def b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
@@ -241,6 +245,51 @@ def api_devices() -> JSONResponse:
     for d in devices:
         d["online"] = d["id"] in online
     return JSONResponse({"devices": devices})
+
+
+@app.get("/api/files")
+def api_files() -> JSONResponse:
+    """List in-memory transfer records (M3.0b)."""
+    transfers = list(_transfers.values())
+    return JSONResponse({"transfers": transfers})
+
+
+@app.post("/api/files/init")
+async def api_files_init(request: Request) -> JSONResponse:
+    """Create a transfer record (M3.0b). Body: {file_name, file_size, from_device_id, to_device_id}."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    file_name = (body.get("file_name") or "").strip()
+    file_size = body.get("file_size")
+    from_device_id = (body.get("from_device_id") or "").strip()
+    to_device_id = (body.get("to_device_id") or "").strip()
+    if not file_name or file_size is None or not from_device_id or not to_device_id:
+        return JSONResponse({"error": "missing_fields"}, status_code=400)
+    transfer_id = str(uuid.uuid4())
+    _transfers[transfer_id] = {
+        "transfer_id": transfer_id,
+        "file_name": file_name,
+        "file_size": int(file_size),
+        "status": "offered",
+        "from_device_id": from_device_id,
+        "to_device_id": to_device_id,
+        "ts": time.time(),
+    }
+    return JSONResponse(
+        {"transfer_id": transfer_id, "status": "offered"},
+        status_code=201,
+    )
+
+
+@app.get("/api/files/{transfer_id}")
+def api_files_get(transfer_id: str) -> JSONResponse:
+    """Get a single transfer record (M3.0b)."""
+    t = _transfers.get(transfer_id)
+    if t is None:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    return JSONResponse(t)
 
 
 @app.delete("/api/devices/{device_id}")
@@ -554,6 +603,29 @@ async def ws_hub(websocket: WebSocket) -> None:
 
             elif mtype == "echo":
                 await handle_echo(conn, msg)
+
+            elif mtype in ("offer", "accept", "reject", "chunk", "complete", "abort"):
+                # M3.0b: relay transfer frames to the target device over the encrypted WS channel.
+                if not conn.device_id:
+                    await conn.send({"type": "error", "error": "not_hello_first"})
+                    continue
+                target = (msg.get("to_device_id") or "").strip()
+                if not target:
+                    await conn.send({"type": "error", "error": "missing_to_device_id"})
+                    continue
+                if mtype == "offer":
+                    tid = msg.get("transfer_id")
+                    if tid:
+                        _transfers[tid] = {
+                            "transfer_id": tid,
+                            "file_name": msg.get("file_name"),
+                            "file_size": msg.get("file_size"),
+                            "status": "offered",
+                            "from_device_id": conn.device_id,
+                            "to_device_id": target,
+                            "ts": msg.get("ts"),
+                        }
+                await hub.send_to_device(target, msg)
 
             else:
                 await conn.send({"type": "error", "error": "unknown_type"})
