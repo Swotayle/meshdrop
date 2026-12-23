@@ -14,7 +14,10 @@
   if (typeof module === 'object' && module.exports) {
     module.exports = factory();
   } else {
-    root.Sha256 = factory();
+    var api = factory();
+    root.Sha256 = api.Sha256;
+    root.sha256Bytes = api.sha256Bytes;
+    root.sha256Hex = api.sha256Hex;
   }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';

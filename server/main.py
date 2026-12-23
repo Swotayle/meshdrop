@@ -625,7 +625,17 @@ async def ws_hub(websocket: WebSocket) -> None:
                             "to_device_id": target,
                             "ts": msg.get("ts"),
                         }
-                await hub.send_to_device(target, msg)
+                sent = await hub.send_to_device(target, msg)
+                if sent == 0:
+                    await conn.send(
+                        {
+                            "type": "error",
+                            "error": "target_offline",
+                            "to_device_id": target,
+                            "transfer_id": msg.get("transfer_id"),
+                            "frame_type": mtype,
+                        }
+                    )
 
             else:
                 await conn.send({"type": "error", "error": "unknown_type"})

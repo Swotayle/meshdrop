@@ -274,6 +274,12 @@
         handleTransferComplete(msg);
       } else if (msg.type === "abort") {
         handleTransferAbort(msg);
+      } else if (msg.type === "error") {
+        if (msg.error === "target_offline") {
+          onTransferError(new Error("Hedef cihaz çevrimdışı (target_offline)."));
+        } else {
+          console.error("[M3] server error:", msg.error);
+        }
       }
     };
 
@@ -568,9 +574,13 @@
     const f = { ...frame };
     if (targetDeviceId) f.to_device_id = targetDeviceId;
     f.from_device_id = pcIdentity();
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(f));
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const err = new Error("WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + ").");
+      onTransferError(err);
+      return false;
     }
+    ws.send(JSON.stringify(f));
+    return true;
   }
 
   function updateProgress(loaded, total) {
@@ -582,36 +592,81 @@
     pct.textContent = pctVal + "%";
   }
 
+  function setTransferInfo(text) {
+    const info = document.getElementById("transfer-info");
+    if (info) info.textContent = text;
+  }
+
+  function showIncomingTransfer(show) {
+    const panel = document.getElementById("incoming-transfer");
+    if (!panel) return;
+    panel.style.display = show ? "block" : "none";
+  }
+
   function showTransferCard(show) {
     const card = document.getElementById("transfer-card");
     if (!card) return;
-    card.style.display = show ? "block" : "none";
+    // Keep transfer card accessible so users can send files without DevTools.
+    card.style.display = "block";
+    if (!show) showIncomingTransfer(false);
   }
 
   function handleIncomingOffer(msg) {
-    activeTransfer = new Transfer({
-      onSend: (m) => sendTransferFrame(m, msg.from_device_id),
-      onProgress: (loaded, total) => updateProgress(loaded, total),
-      onComplete: (result) => onTransferComplete(result),
-      onError: (err) => onTransferError(err),
-    });
-    activeTransfer.onOffer(msg);
+    try {
+      activeTransfer = new Transfer({
+        onSend: (m) => sendTransferFrame(m, msg.from_device_id),
+        onProgress: (loaded, total) => updateProgress(loaded, total),
+        onComplete: (result) => onTransferComplete(result),
+        onError: (err) => onTransferError(err),
+      });
+      activeTransfer.onOffer(msg);
+    } catch (e) {
+      console.error("[M3] handleIncomingOffer failed:", e);
+      onTransferError(e);
+      return;
+    }
 
-    const info = document.getElementById("transfer-info");
+    const detail = document.getElementById("transfer-info-detail");
     const acceptBtn = document.getElementById("transfer-accept");
     const rejectBtn = document.getElementById("transfer-reject");
-    if (info) info.textContent = msg.file_name + " (" + Math.round(msg.file_size / 1024) + " KB) — kabul ediliyor musunuz?";
+    const label = msg.file_name + " (" + Math.round(msg.file_size / 1024) + " KB) — kabul ediyor musunuz?";
+    if (detail) detail.textContent = label;
+    setTransferInfo(label);
     showTransferCard(true);
-    acceptBtn.onclick = () => {
-      activeTransfer.accept();
-      acceptBtn.disabled = true;
-      rejectBtn.disabled = true;
-    };
-    rejectBtn.onclick = () => {
-      activeTransfer.reject("user_rejected");
-      showTransferCard(false);
-      activeTransfer = null;
-    };
+    showIncomingTransfer(true);
+    if (acceptBtn) {
+      acceptBtn.disabled = false;
+      acceptBtn.onclick = () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          onTransferError(new Error("WebSocket bağlantısı açık değil."));
+          return;
+        }
+        try {
+          activeTransfer.accept();
+          acceptBtn.disabled = true;
+          if (rejectBtn) rejectBtn.disabled = true;
+          setTransferInfo(msg.file_name + " alınıyor...");
+        } catch (e) {
+          console.error("[M3] accept failed:", e);
+          onTransferError(e);
+        }
+      };
+    }
+    if (rejectBtn) {
+      rejectBtn.disabled = false;
+      rejectBtn.onclick = () => {
+        try {
+          if (activeTransfer && ws && ws.readyState === WebSocket.OPEN) {
+            activeTransfer.reject("user_rejected");
+          }
+        } catch (e) {
+          console.error("[M3] reject failed:", e);
+        }
+        showIncomingTransfer(false);
+        setTransferInfo("Transfer reddedildi: " + msg.file_name);
+        activeTransfer = null;
+      };
+    }
   }
 
   function handleTransferAccept(msg) {
@@ -625,8 +680,6 @@
     if (!activeTransfer) return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     onTransferError(new Error(msg.reason || "reddedildi"));
-    showTransferCard(false);
-    activeTransfer = null;
   }
 
   function handleTransferChunk(msg) {
@@ -645,49 +698,62 @@
     if (!activeTransfer) return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     onTransferError(new Error(msg.reason || "peer aborted"));
-    showTransferCard(false);
-    activeTransfer = null;
   }
 
   function onTransferComplete(result) {
-    showTransferCard(false);
-    const blob = new Blob([result.data], { type: activeTransfer ? activeTransfer.mime_type : "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = result.file_name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    showIncomingTransfer(false);
+    const mime = activeTransfer ? activeTransfer.mime_type : "application/octet-stream";
+    if (activeTransfer && activeTransfer.direction === "recv") {
+      const blob = new Blob([result.data], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = result.file_name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+    setTransferInfo("Transfer tamamlandı: " + result.file_name);
     alert("Transfer tamamlandı: " + result.file_name);
     activeTransfer = null;
   }
 
   function onTransferError(err) {
-    showTransferCard(false);
-    alert("Transfer hatası: " + err.message);
+    showIncomingTransfer(false);
+    const msg = err && err.message ? err.message : String(err);
+    setTransferInfo("Transfer hatası: " + msg);
+    alert("Transfer hatası: " + msg);
     activeTransfer = null;
   }
 
   async function sendFile(file, targetDeviceId) {
-    const ab = await file.arrayBuffer();
-    const bytes = new Uint8Array(ab);
-    const fileObj = {
-      data: bytes,
-      name: file.name,
-      mimeType: file.type || "application/octet-stream",
-    };
-    activeTransfer = new Transfer({
-      onSend: (m) => sendTransferFrame(m, targetDeviceId),
-      onProgress: (loaded, total) => updateProgress(loaded, total),
-      onComplete: (result) => onTransferComplete(result),
-      onError: (err) => onTransferError(err),
-    });
-    activeTransfer.sendOffer(fileObj);
-    showTransferCard(true);
-    const info = document.getElementById("transfer-info");
-    if (info) info.textContent = file.name + " gönderiliyor...";
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const err = new Error("WebSocket bağlantısı açık değil. Önce bağlantının kurulmasını bekleyin.");
+      onTransferError(err);
+      return;
+    }
+    try {
+      const ab = await file.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      const fileObj = {
+        data: bytes,
+        name: file.name,
+        mimeType: file.type || "application/octet-stream",
+      };
+      activeTransfer = new Transfer({
+        onSend: (m) => sendTransferFrame(m, targetDeviceId),
+        onProgress: (loaded, total) => updateProgress(loaded, total),
+        onComplete: (result) => onTransferComplete(result),
+        onError: (err) => onTransferError(err),
+      });
+      activeTransfer.sendOffer(fileObj);
+      showTransferCard(true);
+      setTransferInfo(file.name + " gönderiliyor...");
+    } catch (e) {
+      console.error("[M3] sendFile failed:", e);
+      onTransferError(e);
+    }
   }
 
   // M3.0b: dosya gönder butonu
@@ -695,6 +761,10 @@
   const btnSendFile = document.getElementById("btn-send-file");
   if (btnSendFile) {
     btnSendFile.addEventListener("click", async () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        onTransferError(new Error("WebSocket bağlantısı açık değil."));
+        return;
+      }
       if (!fileInput || !fileInput.files.length) {
         alert("Bir dosya seçin.");
         return;
@@ -705,7 +775,12 @@
         alert("Bir hedef cihaz seçin.");
         return;
       }
-      await sendFile(fileInput.files[0], targetId);
+      try {
+        await sendFile(fileInput.files[0], targetId);
+      } catch (e) {
+        console.error("[M3] btn-send-file error:", e);
+        onTransferError(e);
+      }
     });
   }
 

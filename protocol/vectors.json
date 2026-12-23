@@ -2,38 +2,38 @@
   "protocol_name": "Tm9pc2VfWFhfMjU1MTlfQ2hhQ2hhUG9seV9TSEEyNTY=",
   "server": {
     "static": {
-      "priv": "NYPalvbgJDi45Y+7IXvPRpNxWXWkYHCvWLSOoQPKSik=",
-      "pub": "hrHo2byUIgw71RibSasFuUeAvGC+1+yqqILEzzmQoiU="
+      "priv": "d3ly1yOSOatPD57uu/nY5t35FB0j9tG56+eCw5opqEU=",
+      "pub": "Ro3aU48PyNgq+cbtUP8gSan0Xz5t5CzuBC/XiGps+1Y="
     },
     "ephemeral": {
-      "priv": "t5Gjrte6fOmx2usx9CrKZA25asxlnT/apx7YZLTIX0A=",
-      "pub": "7/uCzrrqPrpD5ctuQJSV6Fq6kkVhcXZyy2rII3vDGjI="
+      "priv": "psu2kRbjBFa87UQXMRdYoHphQLGpjmWlovajbt4JuJc=",
+      "pub": "MPoc+vyrIRCd+QGB654UP8UKNB12n51H0AkZ1Edz8Ss="
     }
   },
   "client": {
     "static": {
-      "priv": "kg9AxppTtBqthmh9gTpUoG34i/+Xf66Nf6fNaR3l3ls=",
-      "pub": "h70Vyc4QBcWY6VUlsrz56eGIN3ufppQ/rgYyRzjpkyI="
+      "priv": "QP3/0N4Ns28Wm5kNWqeCnjQZ45D+kyt7IQoDTd2xgzA=",
+      "pub": "3NKP5Z1Z2KZuWXyQvUkvkIb7HPx8TLfFz/XIAq4l7Ek="
     },
     "ephemeral": {
-      "priv": "ohfYUp7ZFMMwaGnfwaNkHZ0o0OaKVNItsWdIfBnBLF0=",
-      "pub": "5CbAYfsCMFi39UEvSErI+6NTuw/cGNU+XhfULpNm9zk="
+      "priv": "UkejctRlkw3dYp+er7LQbBnGfMXkYtWxB7zI+fvt6g8=",
+      "pub": "31btVG9KT3N/R8I6NUBeTdbP8gc2CsN0z2hTWg9ZQEA="
     }
   },
   "dh": {
-    "dh1": "B8eJVO5yqrE8vPMcPBuYsg7NY03WCXwRlr391PH4yyw=",
-    "dh2": "6Xqy3h2QOp6+u78uaZFu7JLbjF+jVmWMvzOdXGn4VjA=",
-    "dh3": "ctIKDbwsTQWxGBzlgF0y1phaDQ4vD96T2dOsaW9O0Qo="
+    "dh1": "Hnwld6iCT6bN/tg8BK7YBggg2CVZL2UOSrA9w3J1BVc=",
+    "dh2": "l96ZKCZ+D+o0edZOJNPRSx3e8F8tokmltkk80XO4lzA=",
+    "dh3": "4i6OHvnaBJl+32ZpO7bcktptHFaGLja/fZyUlupTF3U="
   },
-  "handshake_hash": "GDpvSSj7I7ZNqc3c5dcjcYGdgaX2OqkTtk3Pfzl+eeg=",
-  "sas_code": "587823",
-  "enc_key": "TEtZFXXSX0bt9Vod9lmExl+n9LfUKy1s681oHnhPzZA=",
+  "handshake_hash": "rOBeqSrWvkrx6RKmAAJKi5CGHlQMG+kS6O46YHsrlyE=",
+  "sas_code": "329630",
+  "enc_key": "nKrEnFt3UceDHAE5LnFA0IdJdXcNtwf+m0QzOHlIzhI=",
   "test_plaintext": "SGVsbG8sIE1lc2hEcm9wIE0yIQ==",
   "test_nonce": "AAAAAAAAAAAAAAAA",
-  "test_ciphertext": "fuvBCJamiavq9cD5AWiaOGi5Oibrt/+pGxDHecRZ13EflFQ=",
-  "send_key": "USD4fyPlyfOHHrdf1ZrtDC0+dfr+Zs2GxnHFgFsPoHs=",
-  "recv_key": "Ypm/dt3O89fiZ0xxU/4crJeKNzXnC4OXPI3WkaQFyVY=",
+  "test_ciphertext": "VJLmNzj15wYyzURvbvYLMu/81NOst2QqYTuwy1HhPqO8HbQ=",
+  "send_key": "AjQp9MxEsQfiAwbkq8o340Nz2aX17+BsymFWji+wQsk=",
+  "recv_key": "GARj2NaJ5H7VmQoKEuJVAY6qgd9Tzzm1hB8tc0Tdpxc=",
   "transport_plaintext": "TWVzaERyb3AgTTIuMSB0cmFuc3BvcnQgdGVzdA==",
   "transport_nonce": "AAAAAAAAAAAAAAAA",
-  "transport_ciphertext": "06WPMvValuNMYrvuadVkx6GKbz7zO9sUZXY7pjOIgsaqitUeiHRL3v3UKBE="
+  "transport_ciphertext": "+3K/QLW/Di7SRD5lFoaBQRdXT8WXN8S1/SVlAeZubdnHiXeTddqtQ8bkIVE="
 }

@@ -24,7 +24,12 @@
     var sha = require('./sha256.js');
     module.exports = factory(sha.Sha256 || sha);
   } else {
-    root.Transfer = factory(root.Sha256);
+    var api = factory(root.Sha256 && (root.Sha256.Sha256 || root.Sha256));
+    root.Transfer = api.Transfer;
+    Object.keys(api).forEach(function (k) {
+      if (k !== 'Transfer') root.Transfer[k] = api[k];
+    });
+    root.Transfer.Transfer = api.Transfer;
   }
 })(typeof self !== 'undefined' ? self : this, function (Sha256) {
   'use strict';
