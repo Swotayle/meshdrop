@@ -95,6 +95,8 @@
       return;
     }
     for (const d of devices) {
+      const s = (d.name || "").trim();
+      const displayName = s.length >= 2 ? s : (d.id ? `Telefon-${String(d.id).slice(0, 6)}` : "Telefon");
       const li = document.createElement("li");
       li.className = "device-item";
 
@@ -105,7 +107,7 @@
       info.className = "device-info";
       const nameEl = document.createElement("div");
       nameEl.className = "device-name";
-      nameEl.textContent = d.name;
+      nameEl.textContent = displayName;
       const meta = document.createElement("div");
       meta.className = "device-meta";
       meta.textContent = `${d.online ? "çevrimiçi" : "çevrimdışı"} · eşleşti: ${fmtTime(d.paired_at)}`;
@@ -116,7 +118,7 @@
       btn.className = "btn small danger";
       btn.type = "button";
       btn.textContent = "Kaldır";
-      btn.addEventListener("click", () => removeDevice(d.id, d.name));
+      btn.addEventListener("click", () => removeDevice(d.id, displayName));
 
       li.appendChild(dot);
       li.appendChild(info);
@@ -129,9 +131,11 @@
       const prev = targetSelect.value;
       targetSelect.innerHTML = '<option value="">— hedef cihaz seçin —</option>';
       for (const d of devices) {
+        const s = (d.name || "").trim();
+        const displayName = s.length >= 2 ? s : (d.id ? `Telefon-${String(d.id).slice(0, 6)}` : "Telefon");
         const opt = document.createElement("option");
         opt.value = d.id;
-        opt.textContent = d.name + (d.online ? " (çevrimiçi)" : " (çevrimdışı)");
+        opt.textContent = displayName + (d.online ? " (çevrimiçi)" : " (çevrimdışı)");
         targetSelect.appendChild(opt);
       }
       if (prev && devices.some((d) => d.id === prev)) {

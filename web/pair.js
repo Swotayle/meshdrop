@@ -921,6 +921,12 @@
     return new Date(ts * 1000).toLocaleTimeString();
   }
 
+  function cleanDeviceName(raw, id) {
+    const s = (raw || "").trim();
+    if (s.length >= 2) return s;
+    return id ? `Telefon-${String(id).slice(0, 6)}` : "Telefon";
+  }
+
   function renderDevices(devices) {
     if (!deviceListEl) return;
     deviceListEl.innerHTML = "";
@@ -932,6 +938,7 @@
       return;
     }
     for (const d of devices) {
+      const displayName = cleanDeviceName(d.name, d.id);
       const li = document.createElement("li");
       li.className = "device-item";
 
@@ -942,7 +949,7 @@
       info.className = "device-info";
       const nameEl = document.createElement("div");
       nameEl.className = "device-name";
-      nameEl.textContent = d.name;
+      nameEl.textContent = displayName;
       const meta = document.createElement("div");
       meta.className = "device-meta";
       meta.textContent = `${d.online ? "çevrimiçi" : "çevrimdışı"} · eşleşti: ${fmtTime(d.paired_at)}`;
@@ -953,7 +960,7 @@
       btn.className = "btn small danger";
       btn.type = "button";
       btn.textContent = "Kaldır";
-      btn.addEventListener("click", () => removeDevice(d.id, d.name));
+      btn.addEventListener("click", () => removeDevice(d.id, displayName));
 
       li.appendChild(dot);
       li.appendChild(info);
@@ -988,31 +995,28 @@
 
   async function main() {
     const token = location.hash.replace(/^#/, "").trim();
-    const codeLabel = document.getElementById("code-label");
-    const codeQrNote = document.getElementById("code-qr-note");
+    const codeGroup = document.getElementById("code-group");
+    const manualCodeLink = document.getElementById("manual-code-link");
     const pairCardDesc = document.getElementById("pair-card-desc");
-    nameInput.value = savedName();
+    nameInput.value = cleanDeviceName(savedName(), "").replace(/^Telefon$/, "");
     loadDevices();
 
     if (token) {
       showStatus("pending", "QR token bulundu. Cihaz adını girip 'Eşleş'e bas.");
       pendingToken = token;
       codeInput.disabled = true;
-      codeInput.hidden = true;
-      codeInput.placeholder = "";
-      if (codeLabel) codeLabel.hidden = true;
-      if (codeQrNote) codeQrNote.hidden = false;
-      if (pairCardDesc) pairCardDesc.textContent = "QR ile geldin; cihazına bir isim verip Eşleş'e bas.";
+      if (codeGroup) codeGroup.hidden = true;
+      if (manualCodeLink) manualCodeLink.hidden = false;
+      if (pairCardDesc) pairCardDesc.textContent = "Cihazına bir isim verip Eşleş'e bas.";
       showManual();
       return;
     }
 
     // No token: manual 6-digit code path.
     codeInput.disabled = false;
-    codeInput.hidden = false;
-    codeInput.placeholder = "000000";
-    if (codeLabel) codeLabel.hidden = false;
-    if (codeQrNote) codeQrNote.hidden = true;
+    if (codeGroup) codeGroup.hidden = false;
+    if (manualCodeLink) manualCodeLink.hidden = true;
+    if (pairCardDesc) pairCardDesc.textContent = "PC ekranındaki 6 haneli kodu ve cihaz adını gir.";
     showStatus("pending", "Kodu gir.");
     showManual();
   }
@@ -1020,8 +1024,13 @@
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const code = codeInput.value.trim();
-    const name = nameInput.value.trim();
-    if (!name) return;
+    const rawName = nameInput.value.trim();
+    if (!rawName || rawName.length < 2) {
+      showStatus("error", "Lütfen geçerli bir cihaz adı gir (en az 2 karakter).");
+      nameInput.focus();
+      return;
+    }
+    const name = cleanDeviceName(rawName, deviceId());
     if (!pendingToken && code.length !== 6) return;
 
     const body = pendingToken

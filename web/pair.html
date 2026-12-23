@@ -16,16 +16,18 @@
 
     <section class="card" id="manual-card" hidden>
       <h2>Cihaz Eşleştirme</h2>
-      <p class="muted" id="pair-card-desc">PC ekranındaki 6 haneli kodu ve cihaz adını gir.</p>
+      <p class="muted" id="pair-card-desc">Cihazına bir isim verip Eşleş'e bas.</p>
       <form id="manual-form" class="pair-form">
-        <label id="code-label" for="code-input" class="pair-label">6 haneli kod</label>
-        <input id="code-input" class="code-input" inputmode="numeric"
-               pattern="[0-9]*" maxlength="6" placeholder="000000"
-               autocomplete="one-time-code" />
-        <div id="code-qr-note" class="muted" hidden>QR ile eşleşme — kod gerekmiyor.</div>
+        <div id="code-group" style="display:flex;flex-direction:column;gap:8px;" hidden>
+          <label id="code-label" for="code-input" class="pair-label">6 haneli kod</label>
+          <input id="code-input" class="code-input" inputmode="numeric"
+                 pattern="[0-9]*" maxlength="6" placeholder="000000"
+                 autocomplete="one-time-code" />
+        </div>
         <label for="name-input" class="pair-label">Cihaz adı</label>
         <input id="name-input" maxlength="40" placeholder="Örn. Ali'nin telefonu" required />
         <button class="btn" type="submit">Eşleş</button>
+        <a href="/pair" id="manual-code-link" class="muted" style="font-size:0.85rem;text-align:center;" hidden>6 haneli kodla eşleş</a>
       </form>
     </section>
 
