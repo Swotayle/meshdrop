@@ -248,6 +248,16 @@ h2 {
 
 .pair-status.ok      { background: var(--ok); }
 .pair-status.error   { background: var(--err); }
+
+/* Mobile debug overlay hidden by default (enable via ?debug=1 or DBG button) */
+#debug-log {
+  display: none;
+}
+
+#pair-incoming-card {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
 .pair-status.pending { background: var(--warn); }
 
 .pair-form {

@@ -75,9 +75,11 @@
 
   // ------------------------------------------------ on-screen debug box (<pre> + DBG toggle)
   (() => {
+    const debugEnabled = new URLSearchParams(location.search).get("debug") === "1";
     const pre = document.createElement("pre");
     pre.id = "debug-log";
     pre.style.cssText = [
+      `display:${debugEnabled ? "block" : "none"}`,
       "position:fixed",
       "left:0",
       "right:0",
@@ -112,7 +114,7 @@
       "z-index:99999",
     ].join(";");
     btn.addEventListener("click", () => {
-      pre.style.display = pre.style.display === "none" ? "block" : "none";
+      pre.style.display = pre.style.display === "block" ? "none" : "block";
     });
 
     document.body.appendChild(pre);
