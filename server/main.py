@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from server import crypto, db, pairing
@@ -68,6 +68,16 @@ FAVICON_SVG = (
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon() -> Response:
     return Response(content=FAVICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/pair", include_in_schema=False)
+async def pair_page() -> Response:
+    """QR hedefi: /pair#<token> → web/pair.html.
+
+    StaticFiles(html=True) uzantısız yolu çözmediği için (web/pair yok → 404),
+    mount'tan ÖNCE bu route ile servis edilir.
+    """
+    return FileResponse(WEB_DIR / "pair.html", media_type="text/html")
 
 
 @app.get("/health")

@@ -33,7 +33,8 @@ def init_db() -> None:
                 id        TEXT PRIMARY KEY,
                 name      TEXT NOT NULL,
                 paired_at REAL NOT NULL,
-                last_seen REAL
+                last_seen REAL,
+                public_key TEXT
             )
             """
         )
@@ -49,6 +50,11 @@ def init_db() -> None:
             )
             """
         )
+        # Migration: add public_key column if it doesn't exist
+        try:
+            conn.execute("ALTER TABLE devices ADD COLUMN public_key TEXT")
+        except sqlite3.OperationalError:
+            pass  # Column already exists
 
 
 # ---------------------------------------------------------------- devices
@@ -70,9 +76,26 @@ def upsert_device(device_id: str, name: str, last_seen: Optional[float] = None) 
 def list_devices() -> list[dict]:
     with _lock, _connect() as conn:
         rows = conn.execute(
-            "SELECT id, name, paired_at, last_seen FROM devices ORDER BY paired_at"
+            "SELECT id, name, paired_at, last_seen, public_key FROM devices ORDER BY paired_at"
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_device(device_id: str) -> Optional[dict]:
+    with _lock, _connect() as conn:
+        row = conn.execute(
+            "SELECT id, name, paired_at, last_seen, public_key FROM devices WHERE id = ?",
+            (device_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def set_device_public_key(device_id: str, public_key: str) -> None:
+    with _lock, _connect() as conn:
+        conn.execute(
+            "UPDATE devices SET public_key = ? WHERE id = ?",
+            (public_key, device_id),
+        )
 
 
 def delete_device(device_id: str) -> bool:
