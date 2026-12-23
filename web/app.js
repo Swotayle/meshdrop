@@ -17,6 +17,51 @@
   let countdownTimer = null;
   let expiresAt = 0;
 
+  // M2 Noise handshake state — M2.1: canonical phases + split keys
+  const PHASE_INIT = "init";
+  const PHASE_KEY_EXCHANGE = "key_exchange";
+  const PHASE_SAS_PENDING = "sas_pending";
+  const PHASE_TOFU_PENDING = "tofu_pending";
+  const PHASE_CONFIRMED = "confirmed";
+  const PHASE_SECURE = "secure";
+
+  let noiseState = {
+    phase: PHASE_INIT,
+    clientEphPriv: null,
+    clientEphPub: null,
+    clientStaticPriv: null,
+    clientStaticPub: null,
+    serverEphPub: null,
+    sasCode: null,
+    deviceId: null,
+    sendKey: null,  // Client encrypts with this
+    recvKey: null,  // Client decrypts with this
+    sendNonceCounter: 0,
+    recvNonceCounter: 0,
+  };
+
+  // Load libsodium-wrappers (vendored) — M2.1: single init promise, gate on ready
+  let sodiumReady = null;
+  let sodiumInitialized = false;
+
+  function initSodium() {
+    if (sodiumInitialized) return sodiumReady;
+    sodiumInitialized = true;
+
+    const sodiumScript = document.createElement("script");
+    sodiumScript.src = "vendor/sodium-browser.js";
+    sodiumScript.onload = () => {
+      sodiumReady = sodium.ready.then(() => {
+        console.log("[M2] libsodium initialized");
+      });
+    };
+    document.head.appendChild(sodiumScript);
+    return sodiumReady;
+  }
+
+  // Initialize sodium on load
+  initSodium();
+
   // ---------------------------------------------- UI helpers
 
   function setBadge(state, text) {
@@ -186,6 +231,18 @@
       } else if (msg.type === "pair_ok") {
         // A phone paired; refresh list and countdown state.
         loadDevices();
+        // Start Noise handshake after pairing
+        startNoiseHandshake(msg.device_id);
+      } else if (msg.type === "key_exchange_response") {
+        handleKeyExchangeResponse(msg);
+      } else if (msg.type === "sas_confirm") {
+        handleSasConfirm(msg);
+      } else if (msg.type === "tofu_mismatch") {
+        handleTofuMismatch(msg);
+      } else if (msg.type === "handshake_complete") {
+        handleHandshakeComplete(msg);
+      } else if (msg.type === "echo_response") {
+        handleEchoResponse(msg);
       }
     };
 
@@ -210,6 +267,264 @@
       localStorage.setItem(KEY, id);
     }
     return id;
+  }
+
+  // ---------------------------------------------- M2 Noise handshake
+
+  async function startNoiseHandshake(deviceId) {
+    console.log("[M2] starting Noise handshake for", deviceId);
+
+    // M2.1: Wait for sodium.ready before using crypto
+    await sodiumReady;
+
+    noiseState.deviceId = deviceId;
+    noiseState.phase = PHASE_INIT;
+    // M2.1: reconnect = new session — reset all per-session state
+    noiseState.serverEphPub = null;
+    noiseState.sasCode = null;
+    noiseState.sendKey = null;
+    noiseState.recvKey = null;
+    noiseState.sendNonceCounter = 0;
+    noiseState.recvNonceCounter = 0;
+
+    // Generate client ephemeral keypair (X25519: 32 random bytes + scalarmult_base)
+    const ephPriv = sodium.randombytes_buf(32);
+    noiseState.clientEphPriv = ephPriv;
+    noiseState.clientEphPub = sodium.crypto_scalarmult_base(ephPriv);
+
+    // Generate client static keypair (X25519: 32 random bytes + scalarmult_base)
+    const staticPriv = sodium.randombytes_buf(32);
+    noiseState.clientStaticPriv = staticPriv;
+    noiseState.clientStaticPub = sodium.crypto_scalarmult_base(staticPriv);
+
+    // Send key_exchange message
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      console.error("[M2] WS not open, cannot start handshake");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "key_exchange",
+      client_eph_pub: sodium.to_base64(noiseState.clientEphPub, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.phase = PHASE_KEY_EXCHANGE;
+  }
+
+  function handleKeyExchangeResponse(msg) {
+    console.log("[M2] received key_exchange_response");
+    noiseState.serverEphPub = sodium.from_base64(
+      msg.server_eph_pub,
+      sodium.base64_variants.ORIGINAL
+    );
+
+    // Now send sas_confirm with client static pubkey
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      console.error("[M2] WS not open, cannot send sas_confirm");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "sas_confirm",
+      client_static_pub: sodium.to_base64(noiseState.clientStaticPub, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.phase = PHASE_SAS_PENDING;
+  }
+
+  function handleSasConfirm(msg) {
+    console.log("[M2] received sas_confirm, code:", msg.code);
+    noiseState.sasCode = msg.code;
+
+    // M2.1: derive sendKey/recvKey from transcript hash
+    // Client sendKey = SHA256(transcript_hash + "send") → server decrypts with this
+    // Client recvKey = SHA256(transcript_hash + "recv") → server encrypts with this
+    // Direction: client send → server recv, server send → client recv
+    try {
+      // Build transcript: PROTOCOL_NAME + client_eph_pub + server_eph_pub + server_static_pub + client_static_pub
+      const protocolName = new TextEncoder().encode("Noise_XX_25519_ChaChaPoly_SHA256");
+
+      // Verify we have all required pubkeys
+      if (!noiseState.clientEphPub || !noiseState.serverEphPub || !noiseState.clientStaticPub) {
+        throw new Error("Missing required public keys for transcript");
+      }
+      if (!msg.server_static_pub) {
+        throw new Error("Server did not send server_static_pub");
+      }
+
+      const serverStaticPub = sodium.from_base64(msg.server_static_pub, sodium.base64_variants.ORIGINAL);
+
+      const transcript = new Uint8Array(
+        protocolName.length + 32 + 32 + 32 + 32
+      );
+      transcript.set(protocolName, 0);
+      transcript.set(noiseState.clientEphPub, protocolName.length);
+      transcript.set(noiseState.serverEphPub, protocolName.length + 32);
+      transcript.set(serverStaticPub, protocolName.length + 64);
+      transcript.set(noiseState.clientStaticPub, protocolName.length + 96);
+
+      const transcriptHash = sodium.crypto_hash_sha256(transcript);
+
+      // Derive split keys (client perspective: send = SHA256(hash+"send"), recv = SHA256(hash+"recv"))
+      const sendTag = new TextEncoder().encode("send");
+      const recvTag = new TextEncoder().encode("recv");
+
+      const sendInput = new Uint8Array(transcriptHash.length + sendTag.length);
+      sendInput.set(transcriptHash, 0);
+      sendInput.set(sendTag, transcriptHash.length);
+      noiseState.sendKey = sodium.crypto_hash_sha256(sendInput);
+
+      const recvInput = new Uint8Array(transcriptHash.length + recvTag.length);
+      recvInput.set(transcriptHash, 0);
+      recvInput.set(recvTag, transcriptHash.length);
+      noiseState.recvKey = sodium.crypto_hash_sha256(recvInput);
+
+      console.log("[M2] derived sendKey/recvKey from transcript");
+    } catch (e) {
+      console.error("[M2] failed to derive keys:", e);
+      alert("Key türetme hatası: " + e.message);
+      return;
+    }
+
+    // Show SAS code to user for confirmation
+    showSasDialog(msg.code, noiseState.deviceId);
+  }
+
+  function showSasDialog(code, deviceId) {
+    const confirmed = confirm(
+      `Güvenlik kodu: ${code}\n\n` +
+      `Bu kod diğer cihazda da aynı olmalı.\n` +
+      `Eşleşmeyi onaylıyor musun?`
+    );
+
+    if (confirmed) {
+      confirmHandshake(deviceId, code, false);
+    } else {
+      // User rejected — close connection
+      ws.close(4002, "sas_rejected");
+    }
+  }
+
+  async function confirmHandshake(deviceId, code, acceptTofuChange) {
+    try {
+      const r = await fetch("/api/pair/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          device_id: deviceId,
+          sas_code: code,
+          accept_tofu_change: acceptTofuChange,
+        }),
+      });
+
+      if (!r.ok) {
+        const err = await r.json();
+        console.error("[M2] confirm failed:", err);
+        alert("Handshake onaylanamadı: " + (err.error || r.status));
+      }
+    } catch (e) {
+      console.error("[M2] confirm error:", e);
+      alert("Handshake onaylama hatası: " + e.message);
+    }
+  }
+
+  function handleTofuMismatch(msg) {
+    console.log("[M2] TOFU mismatch detected");
+    noiseState.phase = PHASE_TOFU_PENDING;
+
+    const accepted = confirm(
+      `BU CİHAZ DAHA ÖNCE FARKLI BİR KEY İLE EŞLEŞMİŞ.\n\n` +
+      `Eski key: ${msg.old_key.substring(0, 16)}...\n` +
+      `Yeni key: ${msg.new_key.substring(0, 16)}...\n\n` +
+      `Key değişikliğini kabul ediyor musun?\n` +
+      `(Hayır = bağlantı reddedilecek)`
+    );
+
+    if (accepted) {
+      // Re-send sas_confirm with accept_tofu_change flag via POST
+      confirmHandshake(noiseState.deviceId, noiseState.sasCode, true);
+    } else {
+      ws.close(4002, "tofu_rejected");
+    }
+  }
+
+  function handleHandshakeComplete(msg) {
+    console.log("[M2] handshake complete for", msg.device_id);
+    noiseState.phase = PHASE_CONFIRMED;
+
+    // Start encrypted echo test
+    startEchoTest();
+  }
+
+  async function startEchoTest() {
+    console.log("[M2] starting echo test");
+
+    // M2.1: encrypt with sendKey, use sendNonceCounter
+    if (!noiseState.sendKey) {
+      console.error("[M2] sendKey not set, cannot encrypt echo");
+      return;
+    }
+
+    const plaintext = new TextEncoder().encode("MeshDrop M2 echo test!");
+    // M2.1: 12-byte nonce: 4 zero bytes + 8-byte LE counter
+    const nonce = new Uint8Array(12);
+    // Write counter as little-endian 8 bytes at offset 4
+    for (let i = 0; i < 8; i++) {
+      nonce[4 + i] = (noiseState.sendNonceCounter >> (i * 8)) & 0xff;
+    }
+
+    const ciphertext = sodium.crypto_aead_chacha20poly1305_ietf_encrypt(
+      plaintext,
+      null, // no additional data
+      nonce,
+      noiseState.sendKey
+    );
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      console.error("[M2] WS not open, cannot send echo");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "echo",
+      ciphertext: sodium.to_base64(ciphertext, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.sendNonceCounter += 1;
+    noiseState.phase = PHASE_SECURE;
+  }
+
+  function handleEchoResponse(msg) {
+    console.log("[M2] received echo_response");
+
+    // M2.1: decrypt with recvKey, use recvNonceCounter
+    if (!noiseState.recvKey) {
+      console.error("[M2] recvKey not set, cannot decrypt echo");
+      return;
+    }
+
+    try {
+      const ciphertext = sodium.from_base64(msg.ciphertext, sodium.base64_variants.ORIGINAL);
+      // M2.1: 12-byte nonce: 4 zero bytes + 8-byte LE counter
+      const nonce = new Uint8Array(12);
+      // Write counter as little-endian 8 bytes at offset 4
+      for (let i = 0; i < 8; i++) {
+        nonce[4 + i] = (noiseState.recvNonceCounter >> (i * 8)) & 0xff;
+      }
+
+      const decrypted = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(
+        ciphertext,
+        null,
+        nonce,
+        noiseState.recvKey
+      );
+
+      noiseState.recvNonceCounter += 1;
+
+      const text = new TextDecoder().decode(decrypted);
+      console.log("[M2] echo decrypted:", text);
+      alert("Echo testi başarılı! Mesaj: " + text);
+    } catch (e) {
+      console.error("[M2] echo decrypt failed:", e);
+      alert("Echo çözme hatası: " + e.message);
+    }
   }
 
   // ---------------------------------------------- init

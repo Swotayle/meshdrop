@@ -1,17 +1,30 @@
+import base64
 import json
 import socket
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server import db, pairing
+from server import crypto, db, pairing
 from server.hub import Connection, hub
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+PROTOCOL_NAME = b"Noise_XX_25519_ChaChaPoly_SHA256"
+
+# Canonical handshake phase enum (M2.1)
+# Phases: init → key_exchange → sas_pending → tofu_pending (optional) → confirmed → secure
+PHASE_INIT = "init"
+PHASE_KEY_EXCHANGE = "key_exchange"
+PHASE_SAS_PENDING = "sas_pending"
+PHASE_TOFU_PENDING = "tofu_pending"
+PHASE_CONFIRMED = "confirmed"
+PHASE_SECURE = "secure"
 
 
 def get_lan_ip() -> str:
@@ -30,8 +43,10 @@ async def lifespan(app: FastAPI):
     ip = get_lan_ip()
     app.state.lan_ip = ip
     app.state.current_pairing = pairing.create_pairing()
+    # Server static keypair for Noise_XX
+    app.state.server_static_priv, app.state.server_static_pub = crypto.generate_keypair()
     print("=" * 52)
-    print("  MeshDrop M1")
+    print("  MeshDrop M2")
     print(f"  LAN IP   : {ip}")
     print(f"  Web/API  : http://{ip}:8765")
     print(f"  Pair     : http://{ip}:8765/pair")
@@ -60,11 +75,47 @@ def health() -> JSONResponse:
     return JSONResponse(
         {
             "status": "ok",
-            "milestone": "M1",
+            "milestone": "M2",
             "lan_ip": app.state.lan_ip,
             "port": 8765,
         }
     )
+
+
+# ---------------------------------------------------------------- Noise handshake state
+
+
+@dataclass
+class HandshakeState:
+    """Tracks Noise_XX handshake progress for one WebSocket connection."""
+
+    device_id: str
+    server_eph_priv: bytes = field(default_factory=lambda: b"")
+    server_eph_pub: bytes = field(default_factory=lambda: b"")
+    client_eph_pub: Optional[bytes] = None
+    client_static_pub: Optional[bytes] = None
+    dh1: Optional[bytes] = None
+    dh2: Optional[bytes] = None
+    dh3: Optional[bytes] = None
+    transcript_hash: Optional[bytes] = None
+    sas_code: Optional[str] = None
+    send_key: Optional[bytes] = None  # Server encrypts with this
+    recv_key: Optional[bytes] = None  # Server decrypts with this
+    send_nonce_counter: int = 0
+    recv_nonce_counter: int = 0
+    phase: str = PHASE_INIT
+
+
+# Map device_id -> HandshakeState
+_handshakes: dict[str, HandshakeState] = {}
+
+
+def b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def b64d(s: str) -> bytes:
+    return base64.b64decode(s)
 
 
 # ---------------------------------------------------------------- pairing API
@@ -189,6 +240,226 @@ async def api_device_delete(device_id: str) -> JSONResponse:
     return JSONResponse({"status": "deleted", "device_id": device_id})
 
 
+@app.post("/api/pair/confirm")
+async def pair_confirm(request: Request) -> JSONResponse:
+    """Confirm SAS code match and pin device public key (TOFU).
+
+    Body: {"device_id": "...", "sas_code": "...", "accept_tofu_change": bool (optional)}
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+    device_id = (body.get("device_id") or "").strip()
+    sas_code = (body.get("code") or body.get("sas_code") or "").strip()
+    accept_tofu_change = body.get("accept_tofu_change", False)
+
+    if not device_id or not sas_code:
+        return JSONResponse({"error": "missing_fields"}, status_code=400)
+
+    if device_id not in _handshakes:
+        return JSONResponse({"error": "no_handshake_state"}, status_code=400)
+
+    state = _handshakes[device_id]
+
+    # Verify SAS code matches
+    if state.sas_code != sas_code:
+        return JSONResponse({"error": "sas_mismatch"}, status_code=400)
+
+    # If TOFU mismatch was pending, check if user accepted the change
+    if state.phase == "tofu_pending":
+        if not accept_tofu_change:
+            # User rejected — close connection with 4002
+            conn = hub.find_by_device(device_id)
+            if conn:
+                await conn.send({"type": "tofu_rejected"})
+                await hub.kick_device(device_id, reason="tofu_rejected")
+            return JSONResponse({"error": "tofu_rejected"}, status_code=400)
+
+        # User accepted — update the pinned key
+        client_static_b64_str = b64e(state.client_static_pub)
+        db.set_device_public_key(device_id, client_static_b64_str)
+        print(f"[tofu] key updated: {device_id}")
+
+    # Mark handshake as confirmed
+    state.phase = PHASE_CONFIRMED
+
+    # Notify the client via WS
+    conn = hub.find_by_device(device_id)
+    if conn:
+        await conn.send({"type": "handshake_complete", "device_id": device_id})
+
+    print(f"[noise] handshake complete: {device_id}")
+    return JSONResponse({"status": "confirmed", "device_id": device_id})
+
+
+# ---------------------------------------------------------------- Noise handshake handlers
+
+
+async def handle_key_exchange(conn: Connection, msg: dict) -> None:
+    """Handle client key_exchange message: compute DH, derive SAS, send sas_confirm."""
+    device_id = conn.device_id
+    if not device_id:
+        await conn.send({"type": "error", "error": "not_hello_first"})
+        return
+
+    # Get or create handshake state
+    if device_id not in _handshakes:
+        _handshakes[device_id] = HandshakeState(device_id=device_id)
+    state = _handshakes[device_id]
+
+    # Generate server ephemeral keypair
+    state.server_eph_priv, state.server_eph_pub = crypto.generate_keypair()
+
+    # Receive client ephemeral pubkey
+    client_eph_b64 = msg.get("client_eph_pub")
+    if not client_eph_b64:
+        await conn.send({"type": "error", "error": "missing_client_eph_pub"})
+        return
+    state.client_eph_pub = b64d(client_eph_b64)
+
+    # Compute DH1 (ephemeral-ephemeral)
+    state.dh1 = crypto.dh(state.server_eph_priv, state.client_eph_pub)
+
+    # Send server ephemeral pubkey to client
+    await conn.send(
+        {
+            "type": "key_exchange_response",
+            "server_eph_pub": b64e(state.server_eph_pub),
+        }
+    )
+
+    # Wait for client static pubkey (will come in next message or via /api/pair/confirm)
+    # For now, we'll compute SAS when we have all DH values
+    state.phase = "key_exchange"
+    print(f"[noise] key_exchange: {device_id} (dh1 computed)")
+
+
+async def handle_sas_confirm(conn: Connection, msg: dict) -> None:
+    """Handle client SAS confirmation: verify TOFU, pin public key."""
+    device_id = conn.device_id
+    if not device_id:
+        await conn.send({"type": "error", "error": "not_hello_first"})
+        return
+
+    if device_id not in _handshakes:
+        await conn.send({"type": "error", "error": "no_handshake_state"})
+        return
+
+    state = _handshakes[device_id]
+
+    # Receive client static pubkey
+    client_static_b64 = msg.get("client_static_pub")
+    if not client_static_b64:
+        await conn.send({"type": "error", "error": "missing_client_static_pub"})
+        return
+    state.client_static_pub = b64d(client_static_b64)
+
+    # Compute DH2 (client_static - server_eph) and DH3 (client_static - server_static)
+    # Note: We need server's static key from app state
+    app = conn.websocket.app
+    server_static_priv = app.state.server_static_priv
+    server_static_pub = app.state.server_static_pub
+
+    state.dh2 = crypto.dh(server_static_priv, state.client_eph_pub)
+    state.dh3 = crypto.dh(server_static_priv, state.client_static_pub)
+
+    # Compute transcript hash and SAS
+    state.transcript_hash = crypto.compute_handshake_hash(
+        PROTOCOL_NAME,
+        state.client_eph_pub,
+        state.server_eph_pub,
+        server_static_pub,
+        state.client_static_pub,
+    )
+    state.sas_code = crypto.derive_sas(state.transcript_hash)
+    state.send_key, state.recv_key = crypto.derive_split_keys(state.transcript_hash)
+
+    # TOFU check: does this device already have a pinned public key?
+    existing_device = db.get_device(device_id)
+    client_static_b64_str = b64e(state.client_static_pub)
+
+    if existing_device and existing_device.get("public_key"):
+        # Device already has a pinned key — check if it matches
+        if existing_device["public_key"] != client_static_b64_str:
+            # TOFU mismatch! Send warning and require explicit confirmation
+            await conn.send(
+                {
+                    "type": "tofu_mismatch",
+                    "message": "Bu cihaz daha önce farklı bir key ile eşleşmiş. Key değişikliği kabul edilsin mi?",
+                    "old_key": existing_device["public_key"],
+                    "new_key": client_static_b64_str,
+                }
+            )
+            state.phase = PHASE_TOFU_PENDING
+            print(f"[tofu] mismatch: {device_id} (old vs new key)")
+            return
+
+    # Pin the public key (TOFU: trust on first use)
+    db.set_device_public_key(device_id, client_static_b64_str)
+
+    # Send SAS code to client for display (M2.1: include server_static_pub for transcript)
+    await conn.send(
+        {
+            "type": "sas_confirm",
+            "code": state.sas_code,
+            "client_static_pub": client_static_b64_str,
+            "server_static_pub": b64e(server_static_pub),
+        }
+    )
+
+    state.phase = PHASE_SAS_PENDING
+    print(f"[noise] SAS derived: {device_id} -> {state.sas_code}")
+
+
+async def handle_echo(conn: Connection, msg: dict) -> None:
+    """Handle encrypted echo test message."""
+    device_id = conn.device_id
+    if not device_id:
+        await conn.send({"type": "error", "error": "not_hello_first"})
+        return
+
+    if device_id not in _handshakes:
+        await conn.send({"type": "error", "error": "no_handshake_state"})
+        return
+
+    state = _handshakes[device_id]
+
+    if state.phase not in (PHASE_CONFIRMED, PHASE_SECURE) or not state.send_key or not state.recv_key:
+        await conn.send({"type": "error", "error": "handshake_not_complete"})
+        return
+
+    # Decrypt the echo message using recv_key
+    ciphertext_b64 = msg.get("ciphertext")
+    if not ciphertext_b64:
+        await conn.send({"type": "error", "error": "missing_ciphertext"})
+        return
+
+    try:
+        ciphertext = b64d(ciphertext_b64)
+        nonce = crypto.make_nonce(state.recv_nonce_counter)
+        plaintext = crypto.decrypt(state.recv_key, nonce, ciphertext)
+        state.recv_nonce_counter += 1
+
+        # Send encrypted echo back using send_key
+        reply_nonce = crypto.make_nonce(state.send_nonce_counter)
+        reply_ciphertext = crypto.encrypt(state.send_key, reply_nonce, plaintext)
+        state.send_nonce_counter += 1
+
+        await conn.send(
+            {
+                "type": "echo_response",
+                "ciphertext": b64e(reply_ciphertext),
+            }
+        )
+        print(f"[echo] {device_id}: decrypted and echoed {len(plaintext)} bytes")
+
+    except Exception as e:
+        await conn.send({"type": "error", "error": f"decrypt_failed: {str(e)}"})
+        print(f"[echo] {device_id}: decrypt failed: {e}")
+
+
 # ---------------------------------------------------------------- WebSocket
 
 
@@ -231,6 +502,15 @@ async def ws_hub(websocket: WebSocket) -> None:
 
             elif mtype == "ping":
                 await conn.send({"type": "pong"})
+
+            elif mtype == "key_exchange":
+                await handle_key_exchange(conn, msg)
+
+            elif mtype == "sas_confirm":
+                await handle_sas_confirm(conn, msg)
+
+            elif mtype == "echo":
+                await handle_echo(conn, msg)
 
             else:
                 await conn.send({"type": "error", "error": "unknown_type"})

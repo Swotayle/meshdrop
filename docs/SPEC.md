@@ -1,6 +1,19 @@
-# MeshDrop SPEC — M1
+# MeshDrop SPEC — M1 + M2
 
-Bu doküman M1 milestones'ının protokol ve durum tanımlarını içerir.
+Bu doküman M1 ve M2 milestones'larının protokol ve durum tanımlarını içerir.
+
+## M2 Handshake Phase Enum (Canonical)
+
+Tüm implementasyonlar (server/main.py, web/app.js) bu sabitleri kullanır:
+
+- `init`: Başlangıç durumu
+- `key_exchange`: Client ephemeral gönderdi, server ephemeral aldı
+- `sas_pending`: SAS hesaplandı, kullanıcı onayı bekleniyor
+- `tofu_pending`: TOFU uyuşmazlığı, kullanıcı kararı bekleniyor
+- `confirmed`: SAS onaylandı, public key pin'lendi
+- `secure`: Echo testi başarılı, şifreli iletişim hazır
+
+Echo testi sadece `confirmed` veya `secure` fazında kabul edilir.
 
 ## HTTP API
 

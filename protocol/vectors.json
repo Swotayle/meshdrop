@@ -1,0 +1,39 @@
+{
+  "protocol_name": "Tm9pc2VfWFhfMjU1MTlfQ2hhQ2hhUG9seV9TSEEyNTY=",
+  "server": {
+    "static": {
+      "priv": "NYPalvbgJDi45Y+7IXvPRpNxWXWkYHCvWLSOoQPKSik=",
+      "pub": "hrHo2byUIgw71RibSasFuUeAvGC+1+yqqILEzzmQoiU="
+    },
+    "ephemeral": {
+      "priv": "t5Gjrte6fOmx2usx9CrKZA25asxlnT/apx7YZLTIX0A=",
+      "pub": "7/uCzrrqPrpD5ctuQJSV6Fq6kkVhcXZyy2rII3vDGjI="
+    }
+  },
+  "client": {
+    "static": {
+      "priv": "kg9AxppTtBqthmh9gTpUoG34i/+Xf66Nf6fNaR3l3ls=",
+      "pub": "h70Vyc4QBcWY6VUlsrz56eGIN3ufppQ/rgYyRzjpkyI="
+    },
+    "ephemeral": {
+      "priv": "ohfYUp7ZFMMwaGnfwaNkHZ0o0OaKVNItsWdIfBnBLF0=",
+      "pub": "5CbAYfsCMFi39UEvSErI+6NTuw/cGNU+XhfULpNm9zk="
+    }
+  },
+  "dh": {
+    "dh1": "B8eJVO5yqrE8vPMcPBuYsg7NY03WCXwRlr391PH4yyw=",
+    "dh2": "6Xqy3h2QOp6+u78uaZFu7JLbjF+jVmWMvzOdXGn4VjA=",
+    "dh3": "ctIKDbwsTQWxGBzlgF0y1phaDQ4vD96T2dOsaW9O0Qo="
+  },
+  "handshake_hash": "GDpvSSj7I7ZNqc3c5dcjcYGdgaX2OqkTtk3Pfzl+eeg=",
+  "sas_code": "587823",
+  "enc_key": "TEtZFXXSX0bt9Vod9lmExl+n9LfUKy1s681oHnhPzZA=",
+  "test_plaintext": "SGVsbG8sIE1lc2hEcm9wIE0yIQ==",
+  "test_nonce": "AAAAAAAAAAAAAAAA",
+  "test_ciphertext": "fuvBCJamiavq9cD5AWiaOGi5Oibrt/+pGxDHecRZ13EflFQ=",
+  "send_key": "USD4fyPlyfOHHrdf1ZrtDC0+dfr+Zs2GxnHFgFsPoHs=",
+  "recv_key": "Ypm/dt3O89fiZ0xxU/4crJeKNzXnC4OXPI3WkaQFyVY=",
+  "transport_plaintext": "TWVzaERyb3AgTTIuMSB0cmFuc3BvcnQgdGVzdA==",
+  "transport_nonce": "AAAAAAAAAAAAAAAA",
+  "transport_ciphertext": "06WPMvValuNMYrvuadVkx6GKbz7zO9sUZXY7pjOIgsaqitUeiHRL3v3UKBE="
+}
