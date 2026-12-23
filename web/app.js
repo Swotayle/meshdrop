@@ -40,27 +40,35 @@
     recvNonceCounter: 0,
   };
 
-  // Load libsodium-wrappers (vendored) — M2.1: single init promise, gate on ready
-  let sodiumReady = null;
-  let sodiumInitialized = false;
+  // M2.2: libsodium yüklemesi artık index.html'de (core → wrappers → app, klasik <script>).
+  // Dynamic injection YOK. Tek gate: window.sodium + sodium.ready.
+  let sodium;
+  let sodiumFailed = false;
 
-  function initSodium() {
-    if (sodiumInitialized) return sodiumReady;
-    sodiumInitialized = true;
+  const readyPromise = (async () => {
+    if (!window.sodium) {
+      throw new Error("libsodium yüklenmedi: core+wrappers sırası");
+    }
+    await window.sodium.ready;
+    sodium = window.sodium;
+    return sodium;
+  })();
 
-    const sodiumScript = document.createElement("script");
-    sodiumScript.src = "vendor/sodium-browser.js";
-    sodiumScript.onload = () => {
-      sodiumReady = sodium.ready.then(() => {
-        console.log("[M2] libsodium initialized");
-      });
-    };
-    document.head.appendChild(sodiumScript);
-    return sodiumReady;
-  }
-
-  // Initialize sodium on load
-  initSodium();
+  // Sessiz hata YOK: yüklenemezse görünür UI hatası + kalıcı uyarı.
+  readyPromise
+    .then(() => {
+      console.log("[M2.2] libsodium hazır (window.sodium.ready tamam)");
+    })
+    .catch((err) => {
+      sodiumFailed = true;
+      console.error("[M2.2] libsodium yüklenemedi:", err);
+      const banner = document.createElement("div");
+      banner.className = "badge disconnected";
+      banner.setAttribute("role", "alert");
+      banner.textContent = "KİPTOGRAFİ HATASI: " + err.message +
+        " — vendor/libsodium.js + vendor/sodium-browser.js classic <script> sırasını kontrol et.";
+      document.querySelector(".badge-wrap").appendChild(banner);
+    });
 
   // ---------------------------------------------- UI helpers
 
@@ -274,8 +282,8 @@
   async function startNoiseHandshake(deviceId) {
     console.log("[M2] starting Noise handshake for", deviceId);
 
-    // M2.1: Wait for sodium.ready before using crypto
-    await sodiumReady;
+    // M2.1: libsodium hazır olmadan kripto kullanma
+    await readyPromise;
 
     noiseState.deviceId = deviceId;
     noiseState.phase = PHASE_INIT;
