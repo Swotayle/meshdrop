@@ -258,6 +258,34 @@ h2 {
   width: 100%;
   overflow-wrap: anywhere;
 }
+
+#pair-send-card {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+#pair-file-input {
+  width: 100%;
+  font-size: 0.9rem;
+  color: var(--fg);
+}
+
+#pair-send-target {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.95rem;
+}
+
+.transfer-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--ok);
+  transition: width 0.15s ease;
+}
 .pair-status.pending { background: var(--warn); }
 
 .pair-form {

@@ -352,6 +352,10 @@
         handleEchoResponse(msg);
       } else if (msg.type === "offer") {
         handleIncomingOffer(msg);
+      } else if (msg.type === "accept") {
+        handleOutgoingAccept(msg);
+      } else if (msg.type === "reject") {
+        handleOutgoingReject(msg);
       } else if (msg.type === "chunk") {
         handleIncomingChunk(msg);
       } else if (msg.type === "complete") {
@@ -359,7 +363,14 @@
       } else if (msg.type === "abort") {
         handleIncomingAbort(msg);
       } else if (msg.type === "error") {
-        showStatus("error", "Sunucu hatası: " + (msg.error || "?"));
+        if (msg.error === "target_offline") {
+          if (activeTransfer && activeTransfer.direction === "send") {
+            resetSendUi("Hedef cihaz çevrimdışı.");
+          }
+          showStatus("error", "Hedef cihaz çevrimdışı.");
+        } else {
+          showStatus("error", "Sunucu hatası: " + (msg.error || "?"));
+        }
       }
     };
 
@@ -369,6 +380,9 @@
 
     ws.onclose = (ev) => {
       console.warn("[M2] ws closed:", ev.code, ev.reason);
+      if (activeTransfer && activeTransfer.direction === "send") {
+        resetSendUi(`Bağlantı kapandı (${ev.code}).`);
+      }
       // Eşleşme tamamlandıysa kapatma normal; değilse kullanıcıya göster.
       if (noiseState.phase === PHASE_INIT) {
         showStatus("error", `Bağlantı kapandı (${ev.code}), eşleşme tamamlanamadı.`);
@@ -907,9 +921,217 @@
   function handleIncomingAbort(msg) {
     if (!activeTransfer) return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
-    hideIncomingCard();
-    showStatus("error", "Transfer iptal edildi: " + (msg.reason || "peer aborted"));
-    activeTransfer = null;
+    const reason = msg.reason || "peer aborted";
+    if (activeTransfer.direction === "send") {
+      resetSendUi("Transfer iptal edildi: " + reason);
+    } else {
+      hideIncomingCard();
+      activeTransfer = null;
+    }
+    showStatus("error", "Transfer iptal edildi: " + reason);
+  }
+
+  // ------------------------------------------------ M3 outgoing file transfer (/pair)
+
+  const OFFER_TIMEOUT_MS = 30000;
+  const pairFileInput = document.getElementById("pair-file-input");
+  const pairSendTarget = document.getElementById("pair-send-target");
+  const pairSendBtn = document.getElementById("pair-btn-send");
+  const pairCancelBtn = document.getElementById("pair-btn-cancel");
+  const pairSendProgWrap = document.getElementById("pair-send-progress-wrap");
+  const pairSendProgFill = document.getElementById("pair-send-progress-fill");
+  const pairSendPct = document.getElementById("pair-send-pct");
+  const pairSendInfo = document.getElementById("pair-send-info");
+
+  let sendOfferTimer = null;
+  let sendTargetDeviceId = null;
+  let sendPumpActive = false;
+
+  function clearSendOfferTimer() {
+    if (sendOfferTimer) {
+      clearTimeout(sendOfferTimer);
+      sendOfferTimer = null;
+    }
+  }
+
+  function setSendInfo(text) {
+    if (pairSendInfo) pairSendInfo.textContent = text || "";
+  }
+
+  function setSendProgress(loaded, total) {
+    if (!pairSendProgWrap) return;
+    pairSendProgWrap.style.display = "flex";
+    const pct = total ? Math.round((loaded / total) * 100) : 0;
+    if (pairSendProgFill) pairSendProgFill.style.width = `${pct}%`;
+    if (pairSendPct) pairSendPct.textContent = `${pct}%`;
+  }
+
+  function resetSendUi(message) {
+    clearSendOfferTimer();
+    sendPumpActive = false;
+    sendTargetDeviceId = null;
+    if (activeTransfer && activeTransfer.direction === "send") {
+      activeTransfer = null;
+    }
+    if (pairSendBtn) pairSendBtn.disabled = false;
+    if (pairCancelBtn) pairCancelBtn.style.display = "none";
+    if (pairSendProgWrap) pairSendProgWrap.style.display = "none";
+    if (pairSendProgFill) pairSendProgFill.style.width = "0%";
+    if (pairSendPct) pairSendPct.textContent = "0%";
+    if (message !== undefined) setSendInfo(message);
+  }
+
+  function handleOutgoingAccept(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "send") return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    clearSendOfferTimer();
+    activeTransfer.state = (window.Transfer && window.Transfer.STATE_TRANSFERRING) || "transferring";
+    setSendInfo(`${activeTransfer.file_name} gönderiliyor…`);
+    setSendProgress(0, activeTransfer.chunk_count || 1);
+    pumpSendChunks();
+  }
+
+  function handleOutgoingReject(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "send") return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    const name = activeTransfer.file_name;
+    const reason = msg.reason || "alıcı reddetti";
+    resetSendUi(`Reddedildi: ${name} (${reason})`);
+    showStatus("pending", `Dosya reddedildi: ${name}`);
+  }
+
+  async function pumpSendChunks() {
+    if (sendPumpActive) return;
+    sendPumpActive = true;
+    const t = activeTransfer;
+    try {
+      while (sendPumpActive && activeTransfer === t && t && t.direction === "send") {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          resetSendUi("WebSocket bağlantısı kesildi, gönderim durduruldu.");
+          showStatus("error", "WebSocket bağlantısı kesildi.");
+          return;
+        }
+        const frame = t.sendNextChunk();
+        if (frame === null) break;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    } catch (e) {
+      const errText = e && e.message ? e.message : String(e);
+      console.error("[M3] /pair send chunk error:", errText);
+      resetSendUi("Gönderim hatası: " + errText);
+      showStatus("error", "Gönderim hatası: " + errText);
+    } finally {
+      sendPumpActive = false;
+    }
+  }
+
+  async function sendFileFromPair(file, targetId) {
+    if (typeof window.Transfer !== "function") {
+      setSendInfo("Transfer modülü yüklenemedi.");
+      showStatus("error", "Transfer modülü yüklenemedi.");
+      return;
+    }
+    if (activeTransfer) {
+      setSendInfo("Devam eden bir transfer var, önce onu tamamla veya iptal et.");
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const errMsg = "WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + ").";
+      setSendInfo(errMsg);
+      showStatus("error", errMsg);
+      return;
+    }
+    if (!targetId) {
+      setSendInfo("Önce bir hedef cihaz seç.");
+      return;
+    }
+    if (pairSendBtn) pairSendBtn.disabled = true;
+    if (pairCancelBtn) pairCancelBtn.style.display = "inline-block";
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    setSendInfo(`${file.name} (${sizeMb} MB) okunuyor ve SHA-256 hesaplanıyor…`);
+
+    let data;
+    try {
+      // Yield once so the reading/hashing status renders before large allocations.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const buf = await file.arrayBuffer();
+      data = new Uint8Array(buf);
+    } catch (e) {
+      const errText = e && e.message ? e.message : String(e);
+      console.error("[M3] /pair file read error:", errText);
+      resetSendUi("Dosya okunamadı (bellek yetersiz olabilir): " + errText);
+      showStatus("error", "Dosya okunamadı: " + errText);
+      return;
+    }
+
+    sendTargetDeviceId = targetId;
+    const fileName = file.name;
+    const fileSize = file.size;
+    try {
+      activeTransfer = new window.Transfer({
+        onSend: (m) => sendTransferFrame(m, targetId),
+        onProgress: (loaded, total) => setSendProgress(loaded, total),
+        onComplete: (result) => {
+          const kb = result.file_size < 1024 ? `${result.file_size} B` : `${(result.file_size / 1024).toFixed(1)} KB`;
+          resetSendUi(`Gönderildi: ${result.file_name} (${kb})`);
+          showStatus("ok", `Dosya gönderildi: ${result.file_name} (${kb})`);
+        },
+        onError: (err) => {
+          const errText = err && err.message ? err.message : String(err);
+          resetSendUi("Transfer hatası: " + errText);
+          showStatus("error", "Transfer hatası: " + errText);
+        },
+      });
+      const offer = activeTransfer.sendOffer({
+        data,
+        name: fileName,
+        mimeType: file.type || "application/octet-stream",
+      });
+      if (!offer) {
+        resetSendUi("Dosya teklifi oluşturulamadı.");
+        return;
+      }
+      setSendInfo(`${fileName} (${fileSize < 1024 ? fileSize + " B" : (fileSize / 1024).toFixed(1) + " KB"}) için alıcı onayı bekleniyor…`);
+      clearSendOfferTimer();
+      sendOfferTimer = setTimeout(() => {
+        if (activeTransfer && activeTransfer.direction === "send" && activeTransfer.state === "offering") {
+          try { activeTransfer.abort("offer_timeout"); } catch {}
+          resetSendUi("Alıcıdan yanıt gelmedi (zaman aşımı).");
+          showStatus("error", "Alıcıdan onay gelmedi (zaman aşımı).");
+        }
+      }, OFFER_TIMEOUT_MS);
+    } catch (e) {
+      const errText = e && e.message ? e.message : String(e);
+      console.error("[M3] /pair sendOffer error:", errText);
+      resetSendUi("Gönderim başlatılamadı: " + errText);
+      showStatus("error", "Gönderim başlatılamadı: " + errText);
+    }
+  }
+
+  if (pairSendBtn) {
+    pairSendBtn.addEventListener("click", () => {
+      const file = pairFileInput && pairFileInput.files && pairFileInput.files[0];
+      if (!file) {
+        setSendInfo("Önce bir dosya seç.");
+        return;
+      }
+      const targetId = pairSendTarget ? pairSendTarget.value : "";
+      sendFileFromPair(file, targetId);
+    });
+  }
+
+  if (pairCancelBtn) {
+    pairCancelBtn.addEventListener("click", () => {
+      if (activeTransfer && activeTransfer.direction === "send") {
+        try {
+          activeTransfer.abort("user_cancelled");
+        } catch (e) {
+          console.warn("[M3] /pair abort error:", e);
+        }
+      }
+      resetSendUi("Gönderim iptal edildi.");
+      showStatus("pending", "Dosya gönderimi iptal edildi.");
+    });
   }
 
   // ------------------------------------------------ Cihazlar listesi (/pair)
@@ -927,7 +1149,39 @@
     return id ? `Telefon-${String(id).slice(0, 6)}` : "Telefon";
   }
 
+  function syncSendTarget(devices) {
+    if (!pairSendTarget) return;
+    const selfId = pairedDeviceId || deviceId();
+    const prev = pairSendTarget.value;
+    const candidates = (devices || []).filter((d) => d && d.id && d.id !== selfId);
+    pairSendTarget.innerHTML = "";
+    if (candidates.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Çevrimiçi cihaz yok";
+      pairSendTarget.appendChild(opt);
+      return;
+    }
+    let chosen = "";
+    let preferredPc = "";
+    let firstOnline = "";
+    for (const d of candidates) {
+      const displayName = cleanDeviceName(d.name, d.id);
+      const opt = document.createElement("option");
+      opt.value = d.id;
+      opt.textContent = `${displayName} (${d.online ? "çevrimiçi" : "çevrimdışı"})`;
+      pairSendTarget.appendChild(opt);
+      if (d.id === prev) chosen = d.id;
+      if (d.online) {
+        if (!firstOnline) firstOnline = d.id;
+        if (!preferredPc && /pc/i.test(displayName)) preferredPc = d.id;
+      }
+    }
+    pairSendTarget.value = chosen || preferredPc || firstOnline || candidates[0].id;
+  }
+
   function renderDevices(devices) {
+    syncSendTarget(devices);
     if (!deviceListEl) return;
     deviceListEl.innerHTML = "";
     if (!devices || devices.length === 0) {

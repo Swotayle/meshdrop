@@ -37,6 +37,27 @@
       </ul>
     </section>
 
+    <section class="card" id="pair-send-card">
+      <h2>Dosya Gönder</h2>
+      <div class="transfer-section">
+        <input type="file" id="pair-file-input" />
+        <select id="pair-send-target">
+          <option value="">Hedef cihaz seç…</option>
+        </select>
+        <div class="transfer-actions">
+          <button id="pair-btn-send" class="btn" type="button">Gönder</button>
+          <button id="pair-btn-cancel" class="btn danger" type="button" style="display:none;">İptal</button>
+        </div>
+        <div id="pair-send-progress-wrap" class="transfer-progress-wrap" style="display:none;">
+          <div class="transfer-progress-bar">
+            <div id="pair-send-progress-fill" class="transfer-progress-fill"></div>
+          </div>
+          <span id="pair-send-pct" class="transfer-pct">0%</span>
+        </div>
+        <div id="pair-send-info" class="muted"></div>
+      </div>
+    </section>
+
     <footer class="footer">MeshDrop M1 · düz HTTP (TLS yok)</footer>
   </main>
 
