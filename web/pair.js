@@ -1,4 +1,170 @@
 (() => {
+  // ------------------------------------------------ pure-JS SHA-256 & UUID (non-secure HTTP safe)
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function sha256Bytes(bytes) {
+    const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const len = src.length;
+    const bitLenHi = Math.floor((len * 8) / 0x100000000);
+    const bitLenLo = (len * 8) >>> 0;
+    const paddedLen = Math.ceil((len + 9) / 64) * 64;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(src, 0);
+    buf[len] = 0x80;
+    const view = new DataView(buf.buffer);
+    view.setUint32(paddedLen - 8, bitLenHi, false);
+    view.setUint32(paddedLen - 4, bitLenLo, false);
+
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i++) {
+        w[i] = view.getUint32(offset + i * 4, false);
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+
+        h = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+
+    const out = new Uint8Array(32);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, h0, false); outView.setUint32(4, h1, false);
+    outView.setUint32(8, h2, false); outView.setUint32(12, h3, false);
+    outView.setUint32(16, h4, false); outView.setUint32(20, h5, false);
+    outView.setUint32(24, h6, false); outView.setUint32(28, h7, false);
+    return out;
+  }
+
+  function uuidV4() {
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant
+    const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  // ------------------------------------------------ on-screen debug box (<pre> + DBG toggle)
+  (() => {
+    const pre = document.createElement("pre");
+    pre.id = "debug-log";
+    pre.style.cssText = [
+      "position:fixed",
+      "left:0",
+      "right:0",
+      "bottom:0",
+      "max-height:30vh",
+      "overflow-y:auto",
+      "margin:0",
+      "padding:6px 48px 6px 8px",
+      "background:rgba(15,15,20,0.92)",
+      "color:#e5e7eb",
+      "font:11px/1.35 monospace",
+      "white-space:pre-wrap",
+      "word-break:break-word",
+      "border-top:1px solid #374151",
+      "z-index:99998",
+    ].join(";");
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "debug-toggle";
+    btn.textContent = "DBG";
+    btn.style.cssText = [
+      "position:fixed",
+      "right:6px",
+      "bottom:6px",
+      "padding:2px 6px",
+      "font:10px/1.2 monospace",
+      "background:#1f2937",
+      "color:#93c5fd",
+      "border:1px solid #4b5563",
+      "border-radius:4px",
+      "z-index:99999",
+    ].join(";");
+    btn.addEventListener("click", () => {
+      pre.style.display = pre.style.display === "none" ? "block" : "none";
+    });
+
+    document.body.appendChild(pre);
+    document.body.appendChild(btn);
+
+    const fmt = (a) => {
+      if (a instanceof Error) return a.stack || a.message || String(a);
+      if (typeof a === "object" && a !== null) {
+        try { return JSON.stringify(a); } catch { return String(a); }
+      }
+      return String(a);
+    };
+
+    const appendLine = (level, args) => {
+      const ts = new Date().toTimeString().slice(0, 8);
+      pre.textContent += `[${ts}] [${level}] ${args.map(fmt).join(" ")}\n`;
+      pre.scrollTop = pre.scrollHeight;
+    };
+
+    for (const level of ["log", "warn", "error"]) {
+      const orig = console[level].bind(console);
+      console[level] = (...args) => {
+        orig(...args);
+        appendLine(level.toUpperCase(), args);
+      };
+    }
+
+    window.addEventListener("error", (ev) => {
+      appendLine("UNCAUGHT", [ev.message, ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : "", ev.error].filter(Boolean));
+    });
+
+    window.addEventListener("unhandledrejection", (ev) => {
+      appendLine("REJECT", [ev.reason]);
+    });
+
+    appendLine("CTX", [
+      `isSecureContext=${window.isSecureContext}`,
+      `crypto.subtle=${!!(window.crypto && window.crypto.subtle)}`,
+      `crypto.randomUUID=${!!(window.crypto && typeof window.crypto.randomUUID === "function")}`,
+      `location.host=${location.host}`,
+    ]);
+
+    try {
+      const digest = sha256Bytes(new TextEncoder().encode("abc"));
+      const hex = [...digest].map((x) => x.toString(16).padStart(2, "0")).join("");
+      const ok = hex === "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+      appendLine("SHA-SELFTEST", [ok ? "PASS" : `FAIL(${hex})`]);
+    } catch (e) {
+      appendLine("SHA-SELFTEST", ["ERROR", e]);
+    }
+  })();
+
   const status = document.getElementById("status");
   const manualCard = document.getElementById("manual-card");
   const form = document.getElementById("manual-form");
@@ -6,6 +172,7 @@
   const nameInput = document.getElementById("name-input");
 
   let pendingToken = null; // set when arriving via QR (#token)
+  let pairedDeviceId = null; // set after redeem 201
 
   const ERROR_TR = {
     token_used: "Bu token zaten kullanılmış. PC'de yeni QR üret.",
@@ -34,11 +201,7 @@
     const KEY = "meshdrop_device_id";
     let id = localStorage.getItem(KEY);
     if (!id) {
-      const b = crypto.getRandomValues(new Uint8Array(16));
-      b[6] = (b[6] & 0x0f) | 0x40; // version 4
-      b[8] = (b[8] & 0x3f) | 0x80; // variant
-      const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-      id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      id = uuidV4();
       localStorage.setItem(KEY, id);
     }
     return id;
@@ -59,11 +222,477 @@
     const data = await r.json().catch(() => ({}));
     if (r.status === 201) {
       localStorage.setItem("meshdrop_device_name", body.name);
+      pairedDeviceId = data.device_id || body.device_id;
       showStatus("ok", `Eşleşti: ${data.name}`);
+      console.log("[M2] redeem ok, pairedDeviceId:", pairedDeviceId);
       return true;
     }
     showStatus("error", ERROR_TR[data.error] || `Hata: ${r.status}`);
     return false;
+  }
+
+  // ------------------------------------------------ M2 Noise handshake (telefon tarafı)
+  // app.js'teki akışın telefon kopyası: key_exchange → sas_confirm → SAS → echo.
+
+  const PHASE_INIT = "init";
+  const PHASE_KEY_EXCHANGE = "key_exchange";
+  const PHASE_SAS_PENDING = "sas_pending";
+  const PHASE_TOFU_PENDING = "tofu_pending";
+  const PHASE_CONFIRMED = "confirmed";
+  const PHASE_SECURE = "secure";
+
+  let ws = null;
+  let sodium;
+  let sodiumFailed = false;
+
+  const readyPromise = (async () => {
+    if (!window.sodium) {
+      throw new Error("libsodium yüklenmedi: core+wrappers sırası");
+    }
+    await window.sodium.ready;
+    sodium = window.sodium;
+    return sodium;
+  })();
+
+  readyPromise
+    .then(() => {
+      console.log("[M2.2] libsodium hazır (window.sodium.ready tamam)");
+    })
+    .catch((err) => {
+      sodiumFailed = true;
+      console.error("[M2.2] libsodium yüklenemedi:", err);
+      showStatus("error", "KİPTOGRAFİ HATASI: " + err.message);
+    });
+
+  const noiseState = {
+    phase: PHASE_INIT,
+    clientEphPriv: null,
+    clientEphPub: null,
+    clientStaticPriv: null,
+    clientStaticPub: null,
+    serverEphPub: null,
+    sasCode: null,
+    sendKey: null, // phone encrypts with this
+    recvKey: null, // phone decrypts with this
+    sasConfirmReceived: false,
+    handshakeCompleteReceived: false,
+    sendNonceCounter: 0,
+    recvNonceCounter: 0,
+  };
+  let echoStarted = false;
+
+  function resetNoiseState() {
+    echoStarted = false;
+    noiseState.phase = PHASE_INIT;
+    noiseState.serverEphPub = null;
+    noiseState.sasCode = null;
+    noiseState.sendKey = null;
+    noiseState.recvKey = null;
+    noiseState.sasConfirmReceived = false;
+    noiseState.handshakeCompleteReceived = false;
+    noiseState.sendNonceCounter = 0;
+    noiseState.recvNonceCounter = 0;
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${location.host}/ws`;
+    console.log("[M2] connectWs WS URL:", wsUrl);
+    showStatus("pending", "Sunucuya bağlanılıyor…");
+
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (e) {
+      showStatus("error", "WebSocket açılamadı: " + e.message);
+      return;
+    }
+
+    ws.onopen = () => {
+      echoStarted = false;
+      console.log("[SEQ] onopen");
+      console.log("[M2] ws open, sending hello", pairedDeviceId || deviceId());
+      ws.send(JSON.stringify({
+        type: "hello",
+        device_id: pairedDeviceId || deviceId(),
+        name: savedName() || "Telefon",
+      }));
+      console.log("[SEQ] hello-sent");
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+
+      if (msg.type === "welcome") {
+        // Hello tamam — handshake'i başlat (pair_ok beklemeye gerek yok).
+        startNoiseHandshake();
+      } else if (msg.type === "key_exchange_response") {
+        handleKeyExchangeResponse(msg);
+      } else if (msg.type === "sas_confirm") {
+        try {
+          handleSasConfirm(msg);
+        } catch (err) {
+          console.error("[M2] handleSasConfirm error:", err);
+        }
+      } else if (msg.type === "tofu_mismatch") {
+        handleTofuMismatch(msg);
+      } else if (msg.type === "handshake_complete") {
+        handleHandshakeComplete(msg);
+      } else if (msg.type === "echo_response") {
+        handleEchoResponse(msg);
+      } else if (msg.type === "error") {
+        showStatus("error", "Sunucu hatası: " + (msg.error || "?"));
+      }
+    };
+
+    ws.onerror = (ev) => {
+      console.error("[M2] ws error:", ev);
+    };
+
+    ws.onclose = (ev) => {
+      console.warn("[M2] ws closed:", ev.code, ev.reason);
+      // Eşleşme tamamlandıysa kapatma normal; değilse kullanıcıya göster.
+      if (noiseState.phase === PHASE_INIT) {
+        showStatus("error", `Bağlantı kapandı (${ev.code}), eşleşme tamamlanamadı.`);
+      }
+    };
+  }
+
+  async function startNoiseHandshake() {
+    try {
+      await readyPromise;
+    } catch (e) {
+      return; // hata zaten showStatus ile gösterildi
+    }
+
+    resetNoiseState();
+    noiseState.phase = PHASE_INIT;
+
+    // Ephemeral + static X25519: 32 random bytes + scalarmult_base (Python ile aynı)
+    const ephPriv = sodium.randombytes_buf(32);
+    noiseState.clientEphPriv = ephPriv;
+    noiseState.clientEphPub = sodium.crypto_scalarmult_base(ephPriv);
+
+    const staticPriv = sodium.randombytes_buf(32);
+    noiseState.clientStaticPriv = staticPriv;
+    noiseState.clientStaticPub = sodium.crypto_scalarmult_base(staticPriv);
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showStatus("error", "WS açık değil, handshake başlatılamadı.");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "key_exchange",
+      client_eph_pub: sodium.to_base64(noiseState.clientEphPub, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.phase = PHASE_KEY_EXCHANGE;
+    showStatus("pending", "Anahtar alışverişi…");
+  }
+
+  function handleKeyExchangeResponse(msg) {
+    noiseState.serverEphPub = sodium.from_base64(
+      msg.server_eph_pub,
+      sodium.base64_variants.ORIGINAL
+    );
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showStatus("error", "WS açık değil, sas_confirm gönderilemedi.");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "sas_confirm",
+      client_static_pub: sodium.to_base64(noiseState.clientStaticPub, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.phase = PHASE_SAS_PENDING;
+    showStatus("pending", "Güvenlik kodu bekleniyor…");
+  }
+
+  function deriveSplitKeys(serverStaticPubB64) {
+    const enc = new TextEncoder();
+    const protocolName = enc.encode("Noise_XX_25519_ChaChaPoly_SHA256");
+
+    if (!noiseState.clientEphPub || !noiseState.serverEphPub || !noiseState.clientStaticPub) {
+      throw new Error("Missing required public keys for transcript");
+    }
+    if (!serverStaticPubB64) {
+      throw new Error("Server did not send server_static_pub");
+    }
+
+    const serverStaticPub = sodium.from_base64(serverStaticPubB64, sodium.base64_variants.ORIGINAL);
+
+    const transcript = new Uint8Array(protocolName.length + 32 + 32 + 32 + 32);
+    transcript.set(protocolName, 0);
+    transcript.set(noiseState.clientEphPub, protocolName.length);
+    transcript.set(noiseState.serverEphPub, protocolName.length + 32);
+    transcript.set(serverStaticPub, protocolName.length + 64);
+    transcript.set(noiseState.clientStaticPub, protocolName.length + 96);
+
+    const transcriptHash = sha256Bytes(transcript);
+
+    const sendTag = enc.encode("send");
+    const recvTag = enc.encode("recv");
+
+    const sendInput = new Uint8Array(transcriptHash.length + sendTag.length);
+    sendInput.set(transcriptHash, 0);
+    sendInput.set(sendTag, transcriptHash.length);
+    noiseState.sendKey = sha256Bytes(sendInput);
+
+    const recvInput = new Uint8Array(transcriptHash.length + recvTag.length);
+    recvInput.set(transcriptHash, 0);
+    recvInput.set(recvTag, transcriptHash.length);
+    noiseState.recvKey = sha256Bytes(recvInput);
+    console.log("[SEQ] split-set sendKey=set recvKey=set");
+
+    const hex = (u8) => [...u8].map((x) => x.toString(16).padStart(2, "0")).join("");
+    console.log(
+      "[SPLIT-TX]",
+      "ck=none",
+      `h=${hex(transcriptHash)}`,
+      `sendInput=${hex(sendInput)}`,
+      `recvInput=${hex(recvInput)}`,
+      `sendKey=${hex(noiseState.sendKey)}`,
+      `recvKey=${hex(noiseState.recvKey)}`
+    );
+  }
+
+  function handleSasConfirm(msg) {
+    noiseState.sasConfirmReceived = true;
+    noiseState.sasCode = msg.code;
+
+    try {
+      deriveSplitKeys(msg.server_static_pub);
+    } catch (e) {
+      console.error("[M2] failed to derive keys:", e);
+      showStatus("error", "Key türetme hatası: " + e.message);
+      return;
+    }
+
+    showSasDialog(msg.code);
+  }
+
+  function showSasDialog(code) {
+    const confirmed = confirm(
+      `Güvenlik kodu: ${code}\n\n` +
+      `Bu kod diğer cihazda da aynı olmalı.\n` +
+      `Eşleşmeyi onaylıyor musun?`
+    );
+
+    if (confirmed) {
+      confirmHandshake(pairedDeviceId || deviceId(), code, false);
+    } else {
+      if (ws) ws.close(4002, "sas_rejected");
+      showStatus("error", "Eşleşme reddedildi (SAS).");
+    }
+  }
+
+  async function confirmHandshake(deviceId_, code, acceptTofuChange) {
+    const payload = {
+      device_id: deviceId_ || "",
+      sas_code: code || "",
+      accept_tofu_change: Boolean(acceptTofuChange),
+    };
+    try {
+      const r = await fetch("/api/pair/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        console.error(
+          "[M2] confirm failed:",
+          err,
+          "payload_keys:",
+          Object.keys(payload),
+          "has_device_id:",
+          Boolean(payload.device_id),
+          "has_sas_code:",
+          Boolean(payload.sas_code)
+        );
+        showStatus("error", "Handshake onaylanamadı: " + (err.error || r.status));
+      }
+    } catch (e) {
+      console.error("[M2] confirm error:", e, "payload_keys:", Object.keys(payload));
+      showStatus("error", "Handshake onaylama hatası: " + e.message);
+    }
+  }
+
+  function handleTofuMismatch(msg) {
+    noiseState.phase = PHASE_TOFU_PENDING;
+    if (msg.code) {
+      noiseState.sasCode = msg.code;
+    }
+
+    const accepted = confirm(
+      `BU CİHAZ DAHA ÖNCE FARKLI BİR KEY İLE EŞLEŞMİŞ.\n\n` +
+      `Eski key: ${(msg.old_key || "").substring(0, 16)}...\n` +
+      `Yeni key: ${(msg.new_key || "").substring(0, 16)}...\n\n` +
+      `Key değişikliğini kabul ediyor musun?\n` +
+      `(Hayır = bağlantı reddedilecek)`
+    );
+
+    if (accepted) {
+      try {
+        deriveSplitKeys(msg.server_static_pub);
+      } catch (e) {
+        console.error("[M2] failed to derive keys (TOFU):", e);
+        showStatus("error", "Key türetme hatası: " + e.message);
+        return;
+      }
+      confirmHandshake(pairedDeviceId || deviceId(), noiseState.sasCode, true);
+    } else {
+      if (ws) ws.close(4002, "tofu_rejected");
+      showStatus("error", "Key değişikliği reddedildi (TOFU).");
+    }
+  }
+
+  function tryStartEcho() {
+    const ready = Boolean(
+      !echoStarted &&
+      noiseState.sendKey &&
+      noiseState.recvKey &&
+      noiseState.phase === PHASE_CONFIRMED
+    );
+    console.log(
+      `[SEQ] echo-try ready=${ready} echoStarted=${echoStarted} phase=${noiseState.phase} sendKey=${noiseState.sendKey ? "set" : "null"} recvKey=${noiseState.recvKey ? "set" : "null"}`
+    );
+    if (!ready) {
+      if (!noiseState.sendKey || !noiseState.recvKey) {
+        console.error(
+          `[M2] handshake_complete before split keys: phase=${noiseState.phase} sas_confirm=${noiseState.sasConfirmReceived} handshake_complete=${noiseState.handshakeCompleteReceived} sendKey=${noiseState.sendKey ? "set" : "null"} recvKey=${noiseState.recvKey ? "set" : "null"}`
+        );
+        showStatus("error", "Şifreli test başlatılamadı: split key henüz türetilmedi.");
+      }
+      return;
+    }
+    echoStarted = true;
+    showStatus("ok", "Eşleşme doğrulandı. Şifreli test başlıyor…");
+    startEchoTest().catch((e) => {
+      console.error("[M2] startEchoTest error:", e);
+      showStatus("error", "Echo başlatma hatası: " + (e.message || e));
+    });
+  }
+
+  function handleHandshakeComplete(msg) {
+    noiseState.phase = PHASE_CONFIRMED;
+    noiseState.handshakeCompleteReceived = true;
+    console.log(`[SEQ] confirm-ack phase=${noiseState.phase} sas_confirm=${noiseState.sasConfirmReceived}`);
+    tryStartEcho();
+  }
+
+  function makeNonce(counter) {
+    // 12-byte nonce: 4 zero bytes + 8-byte little-endian counter (matches server/crypto.py)
+    const nonce = new Uint8Array(12);
+    const view = new DataView(nonce.buffer);
+    const low = counter >>> 0;
+    const high = Math.floor(counter / 0x100000000) >>> 0;
+    view.setUint32(4, low, true);
+    view.setUint32(8, high, true);
+    return nonce;
+  }
+
+  async function startEchoTest() {
+    if (!noiseState.sendKey || !noiseState.recvKey) {
+      console.error(
+        `[M2] sendKey not set, cannot encrypt echo: phase=${noiseState.phase} sas_confirm=${noiseState.sasConfirmReceived} handshake_complete=${noiseState.handshakeCompleteReceived} sendKey=${noiseState.sendKey ? "set" : "null"} recvKey=${noiseState.recvKey ? "set" : "null"}`
+      );
+      return;
+    }
+
+    const plaintext = new TextEncoder().encode("MeshDrop M2 echo test!");
+    const nonce = makeNonce(noiseState.sendNonceCounter);
+    const expectedNonceLen = sodium.crypto_aead_chacha20poly1305_ietf_NPUBBYTES;
+
+    let ciphertext;
+    try {
+      if (!(nonce instanceof Uint8Array) || nonce.byteLength !== expectedNonceLen) {
+        throw new TypeError(
+          `invalid nonce (type=${Object.prototype.toString.call(nonce)}, byteLength=${nonce && nonce.byteLength}, expected=${expectedNonceLen})`
+        );
+      }
+      // libsodium.js signature: (message, additional_data, secret_nonce, public_nonce, key)
+      ciphertext = sodium.crypto_aead_chacha20poly1305_ietf_encrypt(
+        plaintext,
+        null,
+        null,
+        nonce,
+        noiseState.sendKey
+      );
+      const toHex = (u8, max) =>
+        [...u8.slice(0, max === undefined ? u8.length : max)]
+          .map((x) => x.toString(16).padStart(2, "0"))
+          .join("");
+      console.log(
+        "[AEAD-TX]",
+        `n=${noiseState.sendNonceCounter}`,
+        `key=${toHex(noiseState.sendKey, 8)}`,
+        `nonce=${toHex(nonce)}`,
+        `ad=`,
+        `ct=${toHex(ciphertext, 16)}`
+      );
+    } catch (e) {
+      console.error(
+        `[M2] echo encrypt failed: type=${Object.prototype.toString.call(nonce)}, byteLength=${nonce && nonce.byteLength}`,
+        e
+      );
+      showStatus("error", "Echo şifreleme hatası: " + (e.message || e));
+      return;
+    }
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      console.error("[M2] WS not open, cannot send echo");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "echo",
+      ciphertext: sodium.to_base64(ciphertext, sodium.base64_variants.ORIGINAL),
+    }));
+
+    noiseState.sendNonceCounter += 1;
+    noiseState.phase = PHASE_SECURE;
+  }
+
+  function handleEchoResponse(msg) {
+    if (!noiseState.recvKey) {
+      console.error("[M2] recvKey not set, cannot decrypt echo");
+      return;
+    }
+
+    const nonce = makeNonce(noiseState.recvNonceCounter);
+    const expectedNonceLen = sodium.crypto_aead_chacha20poly1305_ietf_NPUBBYTES;
+
+    try {
+      if (!(nonce instanceof Uint8Array) || nonce.byteLength !== expectedNonceLen) {
+        throw new TypeError(
+          `invalid nonce (type=${Object.prototype.toString.call(nonce)}, byteLength=${nonce && nonce.byteLength}, expected=${expectedNonceLen})`
+        );
+      }
+      const ciphertext = sodium.from_base64(msg.ciphertext, sodium.base64_variants.ORIGINAL);
+
+      // libsodium.js signature: (secret_nonce, ciphertext, additional_data, public_nonce, key)
+      const decrypted = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(
+        null,
+        ciphertext,
+        null,
+        nonce,
+        noiseState.recvKey
+      );
+
+      noiseState.recvNonceCounter += 1;
+
+      const text = new TextDecoder().decode(decrypted);
+      console.log("[M2] echo decrypted:", text);
+      showStatus("ok", "Şifreli echo başarılı! Mesaj: " + text);
+    } catch (e) {
+      console.error(
+        `[M2] echo decrypt failed: type=${Object.prototype.toString.call(nonce)}, byteLength=${nonce && nonce.byteLength}`,
+        e
+      );
+      showStatus("error", "Echo çözme hatası: " + (e.message || e));
+    }
   }
 
   // ------------------------------------------------ flow
@@ -102,13 +731,16 @@
     showStatus("pending", pendingToken ? "Eşleşiyor…" : "Kod doğrulanıyor…");
     try {
       const ok = await redeem(body);
-      if (ok) return;
-      // 410/429/400 -> user can fix name or try again
-      if (pendingToken) showManual();
+      if (!ok) return;
+      // Eşleşme tamam — Noise handshake'e geç (WS + SAS + echo).
+      connectWs();
     } catch (e) {
-      showStatus("error", "Sunucuya ulaşılamadı.");
+      console.error("[M2] redeem/connectWs error:", e);
+      showStatus("error", "Sunucuya ulaşılamadı: " + (e.message || e));
     }
   });
 
-  main();
+  main().catch((err) => {
+    console.error("[M2] main error:", err);
+  });
 })();

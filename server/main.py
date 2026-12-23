@@ -57,6 +57,17 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="MeshDrop", lifespan=lifespan)
 
+NO_STORE_PATHS = {"/pair", "/pair.js", "/app.js"}
+
+
+@app.middleware("http")
+async def no_store_static(request: Request, call_next) -> Response:
+    response = await call_next(request)
+    path = request.url.path
+    if path in NO_STORE_PATHS or path.startswith("/vendor/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 FAVICON_SVG = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     b'<rect width="32" height="32" rx="6" fill="#0f1115"/>'
@@ -384,7 +395,20 @@ async def handle_sas_confirm(conn: Connection, msg: dict) -> None:
         state.client_static_pub,
     )
     state.sas_code = crypto.derive_sas(state.transcript_hash)
-    state.send_key, state.recv_key = crypto.derive_split_keys(state.transcript_hash)
+    send_key, recv_key = crypto.derive_split_keys(state.transcript_hash)
+    state.send_key = recv_key
+    state.recv_key = send_key
+    send_input = state.transcript_hash + b"send"
+    recv_input = state.transcript_hash + b"recv"
+    print(
+        "[SPLIT-RX] "
+        f"ck=none "
+        f"h={state.transcript_hash.hex()} "
+        f"send_input={send_input.hex()} "
+        f"recv_input={recv_input.hex()} "
+        f"k1(send_key)={state.send_key.hex()} "
+        f"k2(recv_key)={state.recv_key.hex()}"
+    )
 
     # TOFU check: does this device already have a pinned public key?
     existing_device = db.get_device(device_id)
@@ -400,6 +424,8 @@ async def handle_sas_confirm(conn: Connection, msg: dict) -> None:
                     "message": "Bu cihaz daha önce farklı bir key ile eşleşmiş. Key değişikliği kabul edilsin mi?",
                     "old_key": existing_device["public_key"],
                     "new_key": client_static_b64_str,
+                    "code": state.sas_code,
+                    "server_static_pub": b64e(server_static_pub),
                 }
             )
             state.phase = PHASE_TOFU_PENDING
@@ -449,6 +475,13 @@ async def handle_echo(conn: Connection, msg: dict) -> None:
     try:
         ciphertext = b64d(ciphertext_b64)
         nonce = crypto.make_nonce(state.recv_nonce_counter)
+        print(
+            f"[AEAD-RX] n={state.recv_nonce_counter} "
+            f"key={state.recv_key[:8].hex()} "
+            f"nonce={nonce.hex()} "
+            f"ad= "
+            f"ct={ciphertext[:16].hex()}"
+        )
         plaintext = crypto.decrypt(state.recv_key, nonce, ciphertext)
         state.recv_nonce_counter += 1
 
