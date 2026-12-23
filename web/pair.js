@@ -993,59 +993,30 @@
 
   // ------------------------------------------------ flow
 
-  function setManualMode(focusInput) {
-    const codeGroup = document.getElementById("code-group");
-    const manualCodeLink = document.getElementById("manual-code-link");
-    const pairCardDesc = document.getElementById("pair-card-desc");
-    pendingToken = null;
-    if (location.hash) {
-      history.replaceState(null, "", location.pathname + location.search);
-    }
-    codeInput.disabled = false;
-    codeInput.required = true;
-    if (codeGroup) {
-      codeGroup.hidden = false;
-      codeGroup.style.display = "flex";
-    }
-    if (manualCodeLink) manualCodeLink.hidden = true;
-    if (pairCardDesc) pairCardDesc.textContent = "PC ekranındaki 6 haneli kodu ve cihaz adını gir.";
-    showStatus("pending", "Kodu gir.");
-    showManual();
-    if (focusInput) codeInput.focus();
-  }
-
   async function main() {
     const token = location.hash.replace(/^#/, "").trim();
     const codeGroup = document.getElementById("code-group");
-    const manualCodeLink = document.getElementById("manual-code-link");
     const pairCardDesc = document.getElementById("pair-card-desc");
     nameInput.value = cleanDeviceName(savedName(), "").replace(/^Telefon$/, "");
     loadDevices();
 
-    if (manualCodeLink) {
-      manualCodeLink.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        setManualMode(true);
-      });
+    codeInput.disabled = false;
+    codeInput.required = false;
+    if (codeGroup) {
+      codeGroup.hidden = false;
+      codeGroup.style.display = "flex";
     }
 
     if (token) {
-      showStatus("pending", "QR token bulundu. Cihaz adını girip 'Eşleş'e bas.");
       pendingToken = token;
-      codeInput.disabled = true;
-      codeInput.required = false;
-      if (codeGroup) {
-        codeGroup.hidden = true;
-        codeGroup.style.display = "none";
-      }
-      if (manualCodeLink) manualCodeLink.hidden = false;
-      if (pairCardDesc) pairCardDesc.textContent = "Cihazına bir isim verip Eşleş'e bas.";
-      showManual();
-      return;
+      if (pairCardDesc) pairCardDesc.textContent = "QR token bulundu. Cihaz adını girip Eşleş'e bas ya da 6 haneli kod gir.";
+      showStatus("pending", "QR token bulundu. Cihaz adını girip 'Eşleş'e bas.");
+    } else {
+      pendingToken = null;
+      if (pairCardDesc) pairCardDesc.textContent = "PC ekranındaki 6 haneli kodu ve cihaz adını gir.";
+      showStatus("pending", "Kodu gir.");
     }
-
-    // No token: manual 6-digit code path (open by default).
-    setManualMode(false);
+    showManual();
   }
 
   form.addEventListener("submit", async (ev) => {
@@ -1058,15 +1029,16 @@
       return;
     }
     const name = cleanDeviceName(rawName, deviceId());
-    if (!pendingToken && !/^\d{6}$/.test(code)) {
+    const useCode = code.length > 0 || !pendingToken;
+    if (useCode && !/^\d{6}$/.test(code)) {
       showStatus("error", "Lütfen 6 haneli kodu eksiksiz gir.");
       codeInput.focus();
       return;
     }
 
-    const body = pendingToken
-      ? { token: pendingToken, device_id: deviceId(), name }
-      : { code, device_id: deviceId(), name };
+    const body = useCode
+      ? { code, device_id: deviceId(), name }
+      : { token: pendingToken, device_id: deviceId(), name };
 
     showStatus("pending", pendingToken ? "Eşleşiyor…" : "Kod doğrulanıyor…");
     try {
