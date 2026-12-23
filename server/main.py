@@ -255,17 +255,27 @@ async def pair_redeem(request: Request) -> JSONResponse:
 def _devices_with_online() -> list[dict]:
     online = hub.online_device_ids()
     devices = db.list_devices()
+    seen_ids = set()
     for d in devices:
         d["online"] = d["id"] in online
+        seen_ids.add(d["id"])
+    # Include currently connected hub peers (e.g., PC Panel) not stored in paired DB.
+    for od in hub.online_devices():
+        if od["id"] not in seen_ids:
+            devices.append(
+                {
+                    "id": od["id"],
+                    "name": od["name"] or "Cihaz",
+                    "paired_at": None,
+                    "online": True,
+                }
+            )
     return devices
 
 
 def _presence_payload() -> dict:
     online = hub.online_device_ids()
-    devices = db.list_devices()
-    for d in devices:
-        d["online"] = d["id"] in online
-    return {"type": "presence", "online": online, "devices": devices}
+    return {"type": "presence", "online": sorted(online), "devices": _devices_with_online()}
 
 
 def ip_of(request: Request) -> str:
@@ -274,7 +284,7 @@ def ip_of(request: Request) -> str:
 
 @app.get("/api/devices")
 def api_devices() -> JSONResponse:
-    return JSONResponse({"devices": _devices_with_online()})
+    return JSONResponse({"devices": _devices_with_online(), "online": sorted(hub.online_device_ids())})
 
 
 @app.get("/api/files")

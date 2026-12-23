@@ -327,11 +327,27 @@
       try { msg = JSON.parse(ev.data); } catch { return; }
 
       if (msg.type === "presence") {
-        const onlineSet = new Set(Array.isArray(msg.online) ? msg.online : []);
-        const devices = (msg.devices || []).map((d) => ({
-          ...d,
-          online: typeof d.online === "boolean" ? d.online : onlineSet.has(d.id),
-        }));
+        const onlineList = Array.isArray(msg.online) ? msg.online : [];
+        const onlineSet = new Set(onlineList);
+        const rawDevices = Array.isArray(msg.devices) ? msg.devices : [];
+        console.log(
+          "[pair][presence]",
+          `online=${onlineList.length}`,
+          `devices=${rawDevices.length}`,
+          rawDevices.map((d) => ({
+            id: d && (d.id || d.device_id),
+            name: d && d.name,
+            online: d && d.online,
+            status: d && d.status,
+          }))
+        );
+        const devices = rawDevices.map((d) => {
+          const id = d && (d.id || d.device_id);
+          const isOnline = typeof d.online === "boolean"
+            ? d.online
+            : (d.status === "online" || onlineSet.has(id));
+          return { ...d, id, online: isOnline };
+        });
         renderDevices(devices);
       } else if (msg.type === "welcome") {
         // Hello tamam — handshake'i başlat (pair_ok beklemeye gerek yok).
@@ -1151,14 +1167,23 @@
 
   function syncSendTarget(devices) {
     if (!pairSendTarget) return;
-    const selfId = pairedDeviceId || deviceId();
+    const selfId = (pairedDeviceId || deviceId() || "").trim();
     const prev = pairSendTarget.value;
-    const candidates = (devices || []).filter((d) => d && d.id && d.id !== selfId);
+    const allWithId = (devices || []).filter((d) => d && (d.id || d.device_id));
+    const filtered = allWithId
+      .map((d) => ({
+        ...d,
+        id: d.id || d.device_id,
+        online: typeof d.online === "boolean" ? d.online : d.status === "online",
+      }))
+      .filter((d) => !selfId || d.id !== selfId);
+    // Çevrimiçi olanları öne al; self filtrelemesi tüm cihazları düşürürse ham listeye düşme, net bilgi ver.
+    const candidates = filtered.slice().sort((a, b) => Number(!!b.online) - Number(!!a.online));
     pairSendTarget.innerHTML = "";
     if (candidates.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "Çevrimiçi cihaz yok";
+      opt.textContent = allWithId.length > 0 ? "Başka cihaz yok" : "Çevrimiçi cihaz yok";
       pairSendTarget.appendChild(opt);
       return;
     }
@@ -1196,12 +1221,14 @@
       return;
     }
     for (const d of devices) {
-      const displayName = cleanDeviceName(d.name, d.id);
+      const id = d.id || d.device_id;
+      const isOnline = typeof d.online === "boolean" ? d.online : d.status === "online";
+      const displayName = cleanDeviceName(d.name, id);
       const li = document.createElement("li");
       li.className = "device-item";
 
       const dot = document.createElement("span");
-      dot.className = `dot ${d.online ? "online" : "offline"}`;
+      dot.className = `dot ${isOnline ? "online" : "offline"}`;
 
       const info = document.createElement("div");
       info.className = "device-info";
@@ -1210,19 +1237,24 @@
       nameEl.textContent = displayName;
       const meta = document.createElement("div");
       meta.className = "device-meta";
-      meta.textContent = `${d.online ? "çevrimiçi" : "çevrimdışı"} · eşleşti: ${fmtTime(d.paired_at)}`;
+      const pairedText = d.paired_at ? ` · eşleşti: ${fmtTime(d.paired_at)}` : "";
+      meta.textContent = `${isOnline ? "çevrimiçi" : "çevrimdışı"}${pairedText}`;
       info.appendChild(nameEl);
       info.appendChild(meta);
 
-      const btn = document.createElement("button");
-      btn.className = "btn small danger";
-      btn.type = "button";
-      btn.textContent = "Kaldır";
-      btn.addEventListener("click", () => removeDevice(d.id, displayName));
-
-      li.appendChild(dot);
-      li.appendChild(info);
-      li.appendChild(btn);
+      if (d.paired_at) {
+        const btn = document.createElement("button");
+        btn.className = "btn small danger";
+        btn.type = "button";
+        btn.textContent = "Kaldır";
+        btn.addEventListener("click", () => removeDevice(id, displayName));
+        li.appendChild(dot);
+        li.appendChild(info);
+        li.appendChild(btn);
+      } else {
+        li.appendChild(dot);
+        li.appendChild(info);
+      }
       deviceListEl.appendChild(li);
     }
   }
@@ -1231,9 +1263,32 @@
     if (!deviceListEl) return;
     try {
       const r = await fetch("/api/devices");
-      if (!r.ok) return;
+      if (!r.ok) {
+        console.warn("[pair][devices] HTTP", r.status);
+        return;
+      }
       const data = await r.json();
-      renderDevices(data.devices || []);
+      const onlineSet = new Set(Array.isArray(data.online) ? data.online : []);
+      const rawDevices = Array.isArray(data.devices) ? data.devices : [];
+      console.log(
+        "[pair][devices]",
+        `count=${rawDevices.length}`,
+        `online=${onlineSet.size}`,
+        rawDevices.map((d) => ({
+          id: d && (d.id || d.device_id),
+          name: d && d.name,
+          online: d && d.online,
+          status: d && d.status,
+        }))
+      );
+      const devices = rawDevices.map((d) => {
+        const id = d && (d.id || d.device_id);
+        const isOnline = typeof d.online === "boolean"
+          ? d.online
+          : (d.status === "online" || onlineSet.has(id));
+        return { ...d, id, online: isOnline };
+      });
+      renderDevices(devices);
     } catch (e) {
       console.warn("[pair] loadDevices failed:", e);
     }

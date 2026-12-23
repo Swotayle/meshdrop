@@ -51,6 +51,15 @@ class Hub:
     def online_device_ids(self) -> set[str]:
         return {c.device_id for c in self._conns.values() if c.device_id}
 
+    def online_devices(self) -> list[dict]:
+        seen: dict[str, dict] = {}
+        for c in self._conns.values():
+            if not c.device_id:
+                continue
+            if c.device_id not in seen or (c.name and not seen[c.device_id]["name"]):
+                seen[c.device_id] = {"id": c.device_id, "name": c.name or ""}
+        return list(seen.values())
+
     async def broadcast(self, payload: dict, exclude: WebSocket | None = None) -> None:
         dead: list[WebSocket] = []
         for ws, c in self._conns.items():
