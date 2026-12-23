@@ -1145,7 +1145,7 @@
 
   function cleanDeviceName(raw, id) {
     const s = (raw || "").trim();
-    if (s.length >= 2) return s;
+    if (s.length >= 2 && /[\p{L}\p{N}]/u.test(s)) return s;
     return id ? `Telefon-${String(id).slice(0, 6)}` : "Telefon";
   }
 
@@ -1163,6 +1163,7 @@
       return;
     }
     let chosen = "";
+    let chosenOnline = false;
     let preferredPc = "";
     let firstOnline = "";
     for (const d of candidates) {
@@ -1171,13 +1172,16 @@
       opt.value = d.id;
       opt.textContent = `${displayName} (${d.online ? "çevrimiçi" : "çevrimdışı"})`;
       pairSendTarget.appendChild(opt);
-      if (d.id === prev) chosen = d.id;
+      if (d.id === prev) {
+        chosen = d.id;
+        chosenOnline = !!d.online;
+      }
       if (d.online) {
         if (!firstOnline) firstOnline = d.id;
         if (!preferredPc && /pc/i.test(displayName)) preferredPc = d.id;
       }
     }
-    pairSendTarget.value = chosen || preferredPc || firstOnline || candidates[0].id;
+    pairSendTarget.value = (chosenOnline ? chosen : "") || preferredPc || firstOnline || chosen || candidates[0].id;
   }
 
   function renderDevices(devices) {
