@@ -340,6 +340,14 @@
         handleHandshakeComplete(msg);
       } else if (msg.type === "echo_response") {
         handleEchoResponse(msg);
+      } else if (msg.type === "offer") {
+        handleIncomingOffer(msg);
+      } else if (msg.type === "chunk") {
+        handleIncomingChunk(msg);
+      } else if (msg.type === "complete") {
+        handleIncomingComplete(msg);
+      } else if (msg.type === "abort") {
+        handleIncomingAbort(msg);
       } else if (msg.type === "error") {
         showStatus("error", "Sunucu hatası: " + (msg.error || "?"));
       }
@@ -693,6 +701,205 @@
       );
       showStatus("error", "Echo çözme hatası: " + (e.message || e));
     }
+  }
+
+  // ------------------------------------------------ M3 incoming file transfer (/pair)
+
+  let activeTransfer = null;
+  let incomingCard = null;
+
+  function ensureIncomingCard() {
+    if (incomingCard) return incomingCard;
+    const card = document.createElement("section");
+    card.id = "pair-incoming-card";
+    card.className = "card";
+    card.innerHTML = [
+      '<h2>Gelen Dosya</h2>',
+      '<div id="pair-transfer-info" class="muted"></div>',
+      '<div id="pair-transfer-progress" class="muted" style="margin:6px 0;"></div>',
+      '<div id="pair-transfer-result" class="muted" style="margin:6px 0;word-break:break-all;"></div>',
+      '<div id="pair-transfer-actions" class="transfer-actions" style="display:flex;gap:8px;margin-top:8px;">',
+      '  <button id="pair-transfer-accept" class="btn" type="button">Kabul Et</button>',
+      '  <button id="pair-transfer-reject" class="btn danger" type="button">Reddet</button>',
+      '</div>',
+    ].join("");
+    const anchor = document.querySelector(".container") || document.body;
+    // Place right below #status so the fixed-bottom debug box never covers the buttons on mobile.
+    if (status && status.parentNode === anchor) {
+      anchor.insertBefore(card, status.nextSibling);
+    } else {
+      anchor.appendChild(card);
+    }
+    incomingCard = card;
+    return card;
+  }
+
+  function hideIncomingCard() {
+    if (incomingCard) incomingCard.style.display = "none";
+  }
+
+  function sendTransferFrame(frame, targetDeviceId) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const errMsg = "WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + ").";
+      console.error("[M3] /pair sendTransferFrame blocked:", errMsg, frame && frame.type);
+      showStatus("error", errMsg);
+      return false;
+    }
+    const f = { ...frame };
+    if (targetDeviceId) f.to_device_id = targetDeviceId;
+    f.from_device_id = pairedDeviceId || deviceId();
+    ws.send(JSON.stringify(f));
+    console.log("[M3] /pair sent:", f.type, f.transfer_id || "");
+    return true;
+  }
+
+  function handleIncomingOffer(msg) {
+    if (typeof window.Transfer !== "function") {
+      showStatus("error", "Transfer modülü yüklenemedi.");
+      console.error("[M3] window.Transfer not available on /pair");
+      return;
+    }
+    let userRejected = false;
+    try {
+      activeTransfer = new window.Transfer({
+        onSend: (m) => sendTransferFrame(m, msg.from_device_id),
+        onProgress: (loaded, total) => {
+          const p = document.getElementById("pair-transfer-progress");
+          if (p) p.textContent = total ? `${Math.round((loaded / total) * 100)}% (${loaded}/${total})` : "";
+        },
+        onComplete: (result) => {
+          const mime = activeTransfer ? activeTransfer.mime_type : "application/octet-stream";
+          const blob = new Blob([result.data], { type: mime });
+          const url = URL.createObjectURL(blob);
+          const kb = result.file_size < 1024 ? `${result.file_size} B` : `${(result.file_size / 1024).toFixed(1)} KB`;
+          const shaText = result.sha256 ? `${result.sha256.slice(0, 16)}… (doğrulandı)` : "doğrulandı";
+
+          const card = ensureIncomingCard();
+          card.style.display = "block";
+          const info = document.getElementById("pair-transfer-info");
+          const prog = document.getElementById("pair-transfer-progress");
+          const res = document.getElementById("pair-transfer-result");
+          const actions = document.getElementById("pair-transfer-actions");
+          if (info) info.textContent = `Tamamlandı: ${result.file_name} (${kb})`;
+          if (prog) prog.textContent = "100% — İndirildi";
+          if (actions) actions.style.display = "none";
+          if (res) {
+            res.textContent = `SHA-256: ${shaText} `;
+            const dl = document.createElement("a");
+            dl.href = url;
+            dl.download = result.file_name;
+            dl.textContent = "Tekrar İndir";
+            dl.style.color = "#60a5fa";
+            res.appendChild(dl);
+          }
+
+          try {
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = result.file_name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          } catch (e) {
+            console.error("[M3] auto-download failed:", e);
+          }
+          // Delay revoke so mobile browsers finish reading the Blob download.
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          console.log("[M3] /pair download complete:", result.file_name, result.file_size, result.sha256);
+          showStatus("ok", `Dosya alındı: ${result.file_name} (${kb})`);
+          activeTransfer = null;
+        },
+        onError: (err) => {
+          if (userRejected) return;
+          const prog = document.getElementById("pair-transfer-progress");
+          const errText = err && err.message ? err.message : String(err);
+          if (prog) prog.textContent = "Hata: " + errText;
+          console.error("[M3] /pair transfer error:", errText);
+          showStatus("error", "Transfer hatası: " + errText);
+          activeTransfer = null;
+        },
+      });
+      activeTransfer.onOffer(msg);
+    } catch (e) {
+      console.error("[M3] /pair handleIncomingOffer failed:", e);
+      showStatus("error", "Transfer başlatılamadı: " + (e.message || e));
+      activeTransfer = null;
+      return;
+    }
+
+    const card = ensureIncomingCard();
+    card.style.display = "block";
+    const info = document.getElementById("pair-transfer-info");
+    const prog = document.getElementById("pair-transfer-progress");
+    const res = document.getElementById("pair-transfer-result");
+    const actions = document.getElementById("pair-transfer-actions");
+    const acceptBtn = document.getElementById("pair-transfer-accept");
+    const rejectBtn = document.getElementById("pair-transfer-reject");
+    const kb = (msg.file_size || 0) < 1024 ? `${msg.file_size || 0} B` : `${((msg.file_size || 0) / 1024).toFixed(1)} KB`;
+    if (info) info.textContent = `${msg.file_name} (${kb}) — kabul ediyor musun?`;
+    if (prog) prog.textContent = "Onay bekleniyor…";
+    if (res) res.textContent = "";
+    if (actions) actions.style.display = "flex";
+    showStatus("pending", `Gelen dosya: ${msg.file_name}`);
+
+    if (acceptBtn) {
+      acceptBtn.disabled = false;
+      acceptBtn.onclick = () => {
+        if (!activeTransfer) {
+          showStatus("error", "Aktif transfer bulunamadı.");
+          return;
+        }
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          showStatus("error", "WebSocket bağlantısı açık değil.");
+          return;
+        }
+        try {
+          acceptBtn.disabled = true;
+          if (rejectBtn) rejectBtn.disabled = true;
+          if (prog) prog.textContent = "Kabul gönderildi, bekleniyor…";
+          const sentFrame = activeTransfer.accept();
+          console.log("[M3] /pair accept clicked:", sentFrame && sentFrame.transfer_id);
+        } catch (e) {
+          acceptBtn.disabled = false;
+          if (rejectBtn) rejectBtn.disabled = false;
+          console.error("[M3] /pair accept error:", e);
+          showStatus("error", "Kabul gönderilemedi: " + (e.message || e));
+        }
+      };
+    }
+    if (rejectBtn) {
+      rejectBtn.disabled = false;
+      rejectBtn.onclick = () => {
+        userRejected = true;
+        try {
+          if (activeTransfer) activeTransfer.reject("user_rejected");
+        } catch (e) {
+          console.error("[M3] /pair reject error:", e);
+        }
+        hideIncomingCard();
+        showStatus("pending", "Dosya reddedildi: " + msg.file_name);
+        activeTransfer = null;
+      };
+    }
+  }
+
+  function handleIncomingChunk(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "recv") return;
+    activeTransfer.onChunk(msg);
+  }
+
+  function handleIncomingComplete(msg) {
+    if (!activeTransfer || activeTransfer.direction !== "recv") return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    activeTransfer.onComplete(msg);
+  }
+
+  function handleIncomingAbort(msg) {
+    if (!activeTransfer) return;
+    if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    hideIncomingCard();
+    showStatus("error", "Transfer iptal edildi: " + (msg.reason || "peer aborted"));
+    activeTransfer = null;
   }
 
   // ------------------------------------------------ flow

@@ -16,6 +16,8 @@
   let reconnectTimer = null;
   let countdownTimer = null;
   let expiresAt = 0;
+  let offerTimer = null;
+  const OFFER_TIMEOUT_MS = 30000;
 
   // M2 Noise handshake state — M2.1: canonical phases + split keys
   const PHASE_INIT = "init";
@@ -121,15 +123,19 @@
       li.appendChild(btn);
       deviceList.appendChild(li);
     }
-    // M3.0b: hedef cihaz seçiciyi doldur
+    // M3.0b: hedef cihaz seçiciyi doldur (mevcut seçimi koru)
     const targetSelect = document.getElementById("target-device");
     if (targetSelect) {
+      const prev = targetSelect.value;
       targetSelect.innerHTML = '<option value="">— hedef cihaz seçin —</option>';
       for (const d of devices) {
         const opt = document.createElement("option");
         opt.value = d.id;
         opt.textContent = d.name + (d.online ? " (çevrimiçi)" : " (çevrimdışı)");
         targetSelect.appendChild(opt);
+      }
+      if (prev && devices.some((d) => d.id === prev)) {
+        targetSelect.value = prev;
       }
     }
   }
@@ -246,7 +252,12 @@
       try { msg = JSON.parse(ev.data); } catch { return; }
 
       if (msg.type === "presence") {
-        renderDevices(msg.devices);
+        const onlineSet = new Set(Array.isArray(msg.online) ? msg.online : []);
+        const devices = (msg.devices || []).map((d) => ({
+          ...d,
+          online: typeof d.online === "boolean" ? d.online : onlineSet.has(d.id),
+        }));
+        renderDevices(devices);
       } else if (msg.type === "pair_ok") {
         // A phone paired; refresh list and countdown state.
         loadDevices();
@@ -283,10 +294,17 @@
       }
     };
 
-    ws.onerror = () => { /* onclose will fire right after */ };
+    ws.onerror = (ev) => {
+      console.error("[ws] bağlantı hatası:", WS_URL, ev);
+    };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      console.warn("[ws] bağlantı kapandı:", WS_URL, ev.code, ev.reason || "");
       setBadge("disconnected", "DISCONNECTED");
+      clearOfferTimer();
+      if (activeTransfer) {
+        onTransferError(new Error(`WebSocket bağlantısı kapandı (kod=${ev.code}).`));
+      }
       scheduleReconnect();
     };
   }
@@ -398,7 +416,7 @@
       transcript.set(serverStaticPub, protocolName.length + 64);
       transcript.set(noiseState.clientStaticPub, protocolName.length + 96);
 
-      const transcriptHash = sodium.crypto_hash_sha256(transcript);
+      const transcriptHash = window.sha256Bytes(transcript);
 
       // Derive split keys (client perspective: send = SHA256(hash+"send"), recv = SHA256(hash+"recv"))
       const sendTag = new TextEncoder().encode("send");
@@ -407,12 +425,12 @@
       const sendInput = new Uint8Array(transcriptHash.length + sendTag.length);
       sendInput.set(transcriptHash, 0);
       sendInput.set(sendTag, transcriptHash.length);
-      noiseState.sendKey = sodium.crypto_hash_sha256(sendInput);
+      noiseState.sendKey = window.sha256Bytes(sendInput);
 
       const recvInput = new Uint8Array(transcriptHash.length + recvTag.length);
       recvInput.set(transcriptHash, 0);
       recvInput.set(recvTag, transcriptHash.length);
-      noiseState.recvKey = sodium.crypto_hash_sha256(recvInput);
+      noiseState.recvKey = window.sha256Bytes(recvInput);
 
       console.log("[M2] derived sendKey/recvKey from transcript");
     } catch (e) {
@@ -511,6 +529,7 @@
     const ciphertext = sodium.crypto_aead_chacha20poly1305_ietf_encrypt(
       plaintext,
       null, // no additional data
+      null, // secret_nonce (unused in IETF variant)
       nonce,
       noiseState.sendKey
     );
@@ -547,6 +566,7 @@
       }
 
       const decrypted = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(
+        null,
         ciphertext,
         null,
         nonce,
@@ -672,13 +692,20 @@
   function handleTransferAccept(msg) {
     if (!activeTransfer || activeTransfer.direction !== "send") return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    clearOfferTimer();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      onTransferError(new Error("WebSocket bağlantısı açık değil, parçalar gönderilemedi."));
+      return;
+    }
     activeTransfer.state = Transfer.STATE_TRANSFERRING;
+    setTransferInfo(activeTransfer.file_name + " aktarılıyor...");
     activeTransfer.sendAll();
   }
 
   function handleTransferReject(msg) {
     if (!activeTransfer) return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
+    clearOfferTimer();
     onTransferError(new Error(msg.reason || "reddedildi"));
   }
 
@@ -700,8 +727,27 @@
     onTransferError(new Error(msg.reason || "peer aborted"));
   }
 
+  function resetTransferUi() {
+    updateProgress(0, 1);
+    const sendBtn = document.getElementById("btn-send-file");
+    const acceptBtn = document.getElementById("transfer-accept");
+    const rejectBtn = document.getElementById("transfer-reject");
+    if (sendBtn) sendBtn.disabled = false;
+    if (acceptBtn) acceptBtn.disabled = false;
+    if (rejectBtn) rejectBtn.disabled = false;
+  }
+
+  function clearOfferTimer() {
+    if (offerTimer) {
+      clearTimeout(offerTimer);
+      offerTimer = null;
+    }
+  }
+
   function onTransferComplete(result) {
+    clearOfferTimer();
     showIncomingTransfer(false);
+    resetTransferUi();
     const mime = activeTransfer ? activeTransfer.mime_type : "application/octet-stream";
     if (activeTransfer && activeTransfer.direction === "recv") {
       const blob = new Blob([result.data], { type: mime });
@@ -720,7 +766,9 @@
   }
 
   function onTransferError(err) {
+    clearOfferTimer();
     showIncomingTransfer(false);
+    resetTransferUi();
     const msg = err && err.message ? err.message : String(err);
     setTransferInfo("Transfer hatası: " + msg);
     alert("Transfer hatası: " + msg);
@@ -733,7 +781,14 @@
       onTransferError(err);
       return;
     }
+    const sendBtn = document.getElementById("btn-send-file");
     try {
+      clearOfferTimer();
+      if (sendBtn) sendBtn.disabled = true;
+      updateProgress(0, 1);
+      showTransferCard(true);
+      setTransferInfo(file.name + " gönderiliyor (alıcı onayı bekleniyor)...");
+
       const ab = await file.arrayBuffer();
       const bytes = new Uint8Array(ab);
       const fileObj = {
@@ -747,9 +802,20 @@
         onComplete: (result) => onTransferComplete(result),
         onError: (err) => onTransferError(err),
       });
-      activeTransfer.sendOffer(fileObj);
-      showTransferCard(true);
-      setTransferInfo(file.name + " gönderiliyor...");
+      const sentTransferId = activeTransfer.sendOffer(fileObj);
+      if (activeTransfer && sentTransferId) {
+        offerTimer = setTimeout(() => {
+          if (
+            activeTransfer &&
+            activeTransfer.direction === "send" &&
+            activeTransfer.state === Transfer.STATE_OFFERING
+          ) {
+            onTransferError(
+              new Error("Alıcıdan yanıt alınamadı (30 sn zaman aşımı). Hedef cihazın ana sayfada (/) açık ve bağlı olduğundan emin olun.")
+            );
+          }
+        }, OFFER_TIMEOUT_MS);
+      }
     } catch (e) {
       console.error("[M3] sendFile failed:", e);
       onTransferError(e);

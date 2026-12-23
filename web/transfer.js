@@ -283,7 +283,10 @@
 
   Transfer.prototype.accept = function () {
     var accept = { type: TYPE_ACCEPT, transfer_id: this.transfer_id };
-    this._onSend(accept);
+    var sent = this._onSend(accept);
+    if (sent === false) {
+      return null;
+    }
     this._transition(STATE_TRANSFERRING);
     return accept;
   };

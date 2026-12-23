@@ -1,6 +1,8 @@
 import base64
 import json
+import os
 import socket
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -38,19 +40,41 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
+def get_server_port() -> int:
+    """Resolve listening port from uvicorn CLI --port, PORT env, or default 8765."""
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--port" and i + 1 < len(args):
+            try:
+                return int(args[i + 1])
+            except ValueError:
+                pass
+        elif arg.startswith("--port="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+    try:
+        return int(os.environ.get("PORT", "8765"))
+    except ValueError:
+        return 8765
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
     ip = get_lan_ip()
+    port = get_server_port()
     app.state.lan_ip = ip
+    app.state.port = port
     app.state.current_pairing = pairing.create_pairing()
     # Server static keypair for Noise_XX
     app.state.server_static_priv, app.state.server_static_pub = crypto.generate_keypair()
     print("=" * 52)
     print("  MeshDrop M2")
     print(f"  LAN IP   : {ip}")
-    print(f"  Web/API  : http://{ip}:8765")
-    print(f"  Pair     : http://{ip}:8765/pair")
+    print(f"  Web/API  : http://{ip}:{port}")
+    print(f"  Pair     : http://{ip}:{port}/pair")
     print("=" * 52)
     yield
     print("Sunucu kapatıldı.")
@@ -99,7 +123,7 @@ def health() -> JSONResponse:
             "status": "ok",
             "milestone": "M2",
             "lan_ip": app.state.lan_ip,
-            "port": 8765,
+            "port": app.state.port,
         }
     )
 
@@ -157,7 +181,7 @@ def pair_new(request: Request) -> JSONResponse:
             "code": p["code"],
             "ttl_seconds": pairing.TTL_SECONDS,
             "expires_at": p["expires_at"],
-            "url": f"http://{app.state.lan_ip}:8765/pair#{p['token']}",
+            "url": f"http://{app.state.lan_ip}:{request.url.port or app.state.port}/pair#{p['token']}",
         }
     )
 
@@ -214,13 +238,7 @@ async def pair_redeem(request: Request) -> JSONResponse:
         await conn.send(
             {"type": "pair_ok", "device_id": device_id, "name": name}
         )
-    await hub.broadcast(
-        {
-            "type": "presence",
-            "online": hub.online_device_ids(),
-            "devices": db.list_devices(),
-        }
-    )
+    await hub.broadcast(_presence_payload())
     print(f"[pair] eşleşti: {name} ({device_id}) via {'token' if token else 'code'}")
 
     return JSONResponse(
@@ -228,10 +246,26 @@ async def pair_redeem(request: Request) -> JSONResponse:
             "status": "paired",
             "device_id": device_id,
             "name": name,
-            "devices": db.list_devices(),
+            "devices": _devices_with_online(),
         },
         status_code=201,
     )
+
+
+def _devices_with_online() -> list[dict]:
+    online = hub.online_device_ids()
+    devices = db.list_devices()
+    for d in devices:
+        d["online"] = d["id"] in online
+    return devices
+
+
+def _presence_payload() -> dict:
+    online = hub.online_device_ids()
+    devices = db.list_devices()
+    for d in devices:
+        d["online"] = d["id"] in online
+    return {"type": "presence", "online": online, "devices": devices}
 
 
 def ip_of(request: Request) -> str:
@@ -240,11 +274,7 @@ def ip_of(request: Request) -> str:
 
 @app.get("/api/devices")
 def api_devices() -> JSONResponse:
-    online = hub.online_device_ids()
-    devices = db.list_devices()
-    for d in devices:
-        d["online"] = d["id"] in online
-    return JSONResponse({"devices": devices})
+    return JSONResponse({"devices": _devices_with_online()})
 
 
 @app.get("/api/files")
@@ -299,13 +329,7 @@ async def api_device_delete(device_id: str) -> JSONResponse:
         return JSONResponse({"error": "not_found"}, status_code=404)
     db.revoke_pairings_for_device(device_id)
     await hub.kick_device(device_id, reason="removed")
-    await hub.broadcast(
-        {
-            "type": "presence",
-            "online": hub.online_device_ids(),
-            "devices": db.list_devices(),
-        }
-    )
+    await hub.broadcast(_presence_payload())
     print(f"[device] kaldırıldı: {device_id}")
     return JSONResponse({"status": "deleted", "device_id": device_id})
 
@@ -360,6 +384,7 @@ async def pair_confirm(request: Request) -> JSONResponse:
     if conn:
         await conn.send({"type": "handshake_complete", "device_id": device_id})
 
+    await hub.broadcast(_presence_payload())
     print(f"[noise] handshake complete: {device_id}")
     return JSONResponse({"status": "confirmed", "device_id": device_id})
 
@@ -378,6 +403,9 @@ async def handle_key_exchange(conn: Connection, msg: dict) -> None:
     if device_id not in _handshakes:
         _handshakes[device_id] = HandshakeState(device_id=device_id)
     state = _handshakes[device_id]
+    # Reset nonce counters on a fresh handshake so reconnects never desync.
+    state.send_nonce_counter = 0
+    state.recv_nonce_counter = 0
 
     # Generate server ephemeral keypair
     state.server_eph_priv, state.server_eph_pub = crypto.generate_keypair()
@@ -548,8 +576,15 @@ async def handle_echo(conn: Connection, msg: dict) -> None:
         print(f"[echo] {device_id}: decrypted and echoed {len(plaintext)} bytes")
 
     except Exception as e:
+        key_prefix = state.recv_key[:4].hex() if state.recv_key else "none"
+        nonce_hex = nonce.hex() if "nonce" in locals() else "none"
+        ct_len = len(ciphertext) if "ciphertext" in locals() else 0
+        print(
+            f"[echo][decrypt_failed] role=client->server device={device_id} "
+            f"frame={msg.get('type', 'echo')} n={state.recv_nonce_counter} "
+            f"key_prefix={key_prefix} nonce={nonce_hex} ct_len={ct_len} err={e}"
+        )
         await conn.send({"type": "error", "error": f"decrypt_failed: {str(e)}"})
-        print(f"[echo] {device_id}: decrypt failed: {e}")
 
 
 # ---------------------------------------------------------------- WebSocket
@@ -582,14 +617,7 @@ async def ws_hub(websocket: WebSocket) -> None:
                 conn.device_id = device_id
                 conn.name = name
                 await conn.send({"type": "welcome", "device_id": device_id})
-                await hub.broadcast(
-                    {
-                        "type": "presence",
-                        "online": hub.online_device_ids(),
-                        "devices": db.list_devices(),
-                    },
-                    exclude=websocket,
-                )
+                await hub.broadcast(_presence_payload(), exclude=websocket)
                 print(f"[ws] hello: {name} ({device_id})")
 
             elif mtype == "ping":
@@ -652,13 +680,7 @@ async def ws_hub(websocket: WebSocket) -> None:
         hub.remove(websocket)
         if conn.device_id:
             # Phone went offline: broadcast presence (device stays in registry)
-            await hub.broadcast(
-                {
-                    "type": "presence",
-                    "online": hub.online_device_ids(),
-                    "devices": db.list_devices(),
-                }
-            )
+            await hub.broadcast(_presence_payload())
             print(f"[ws] offline: {conn.name} ({conn.device_id})")
 
 
