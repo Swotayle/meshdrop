@@ -993,6 +993,27 @@
 
   // ------------------------------------------------ flow
 
+  function setManualMode(focusInput) {
+    const codeGroup = document.getElementById("code-group");
+    const manualCodeLink = document.getElementById("manual-code-link");
+    const pairCardDesc = document.getElementById("pair-card-desc");
+    pendingToken = null;
+    if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    codeInput.disabled = false;
+    codeInput.required = true;
+    if (codeGroup) {
+      codeGroup.hidden = false;
+      codeGroup.style.display = "flex";
+    }
+    if (manualCodeLink) manualCodeLink.hidden = true;
+    if (pairCardDesc) pairCardDesc.textContent = "PC ekranındaki 6 haneli kodu ve cihaz adını gir.";
+    showStatus("pending", "Kodu gir.");
+    showManual();
+    if (focusInput) codeInput.focus();
+  }
+
   async function main() {
     const token = location.hash.replace(/^#/, "").trim();
     const codeGroup = document.getElementById("code-group");
@@ -1001,24 +1022,30 @@
     nameInput.value = cleanDeviceName(savedName(), "").replace(/^Telefon$/, "");
     loadDevices();
 
+    if (manualCodeLink) {
+      manualCodeLink.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        setManualMode(true);
+      });
+    }
+
     if (token) {
       showStatus("pending", "QR token bulundu. Cihaz adını girip 'Eşleş'e bas.");
       pendingToken = token;
       codeInput.disabled = true;
-      if (codeGroup) codeGroup.hidden = true;
+      codeInput.required = false;
+      if (codeGroup) {
+        codeGroup.hidden = true;
+        codeGroup.style.display = "none";
+      }
       if (manualCodeLink) manualCodeLink.hidden = false;
       if (pairCardDesc) pairCardDesc.textContent = "Cihazına bir isim verip Eşleş'e bas.";
       showManual();
       return;
     }
 
-    // No token: manual 6-digit code path.
-    codeInput.disabled = false;
-    if (codeGroup) codeGroup.hidden = false;
-    if (manualCodeLink) manualCodeLink.hidden = true;
-    if (pairCardDesc) pairCardDesc.textContent = "PC ekranındaki 6 haneli kodu ve cihaz adını gir.";
-    showStatus("pending", "Kodu gir.");
-    showManual();
+    // No token: manual 6-digit code path (open by default).
+    setManualMode(false);
   }
 
   form.addEventListener("submit", async (ev) => {
@@ -1031,7 +1058,11 @@
       return;
     }
     const name = cleanDeviceName(rawName, deviceId());
-    if (!pendingToken && code.length !== 6) return;
+    if (!pendingToken && !/^\d{6}$/.test(code)) {
+      showStatus("error", "Lütfen 6 haneli kodu eksiksiz gir.");
+      codeInput.focus();
+      return;
+    }
 
     const body = pendingToken
       ? { token: pendingToken, device_id: deviceId(), name }
