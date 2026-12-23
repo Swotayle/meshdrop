@@ -15,15 +15,25 @@
     <div id="status" class="pair-status pending">İşleniyor…</div>
 
     <section class="card" id="manual-card" hidden>
-      <h2>6 haneli kod</h2>
-      <p class="muted">PC ekranındaki kodu gir.</p>
+      <h2>Cihaz Eşleştirme</h2>
+      <p class="muted" id="pair-card-desc">PC ekranındaki 6 haneli kodu ve cihaz adını gir.</p>
       <form id="manual-form" class="pair-form">
+        <label id="code-label" for="code-input" class="pair-label">6 haneli kod</label>
         <input id="code-input" class="code-input" inputmode="numeric"
                pattern="[0-9]*" maxlength="6" placeholder="000000"
                autocomplete="one-time-code" />
-        <input id="name-input" maxlength="40" placeholder="Cihaz adı (örn. Ali'nin telefonu)" required />
+        <div id="code-qr-note" class="muted" hidden>QR ile eşleşme — kod gerekmiyor.</div>
+        <label for="name-input" class="pair-label">Cihaz adı</label>
+        <input id="name-input" maxlength="40" placeholder="Örn. Ali'nin telefonu" required />
         <button class="btn" type="submit">Eşleş</button>
       </form>
+    </section>
+
+    <section class="card" id="devices-card">
+      <h2>Cihazlar</h2>
+      <ul id="device-list" class="device-list">
+        <li class="muted">Yükleniyor…</li>
+      </ul>
     </section>
 
     <footer class="footer">MeshDrop M1 · düz HTTP (TLS yok)</footer>

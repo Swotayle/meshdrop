@@ -319,13 +319,21 @@
         name: savedName() || "Telefon",
       }));
       console.log("[SEQ] hello-sent");
+      loadDevices();
     };
 
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
 
-      if (msg.type === "welcome") {
+      if (msg.type === "presence") {
+        const onlineSet = new Set(Array.isArray(msg.online) ? msg.online : []);
+        const devices = (msg.devices || []).map((d) => ({
+          ...d,
+          online: typeof d.online === "boolean" ? d.online : onlineSet.has(d.id),
+        }));
+        renderDevices(devices);
+      } else if (msg.type === "welcome") {
         // Hello tamam — handshake'i başlat (pair_ok beklemeye gerek yok).
         startNoiseHandshake();
       } else if (msg.type === "key_exchange_response") {
@@ -904,24 +912,107 @@
     activeTransfer = null;
   }
 
+  // ------------------------------------------------ Cihazlar listesi (/pair)
+
+  const deviceListEl = document.getElementById("device-list");
+
+  function fmtTime(ts) {
+    if (!ts) return "—";
+    return new Date(ts * 1000).toLocaleTimeString();
+  }
+
+  function renderDevices(devices) {
+    if (!deviceListEl) return;
+    deviceListEl.innerHTML = "";
+    if (!devices || devices.length === 0) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "Henüz cihaz yok.";
+      deviceListEl.appendChild(li);
+      return;
+    }
+    for (const d of devices) {
+      const li = document.createElement("li");
+      li.className = "device-item";
+
+      const dot = document.createElement("span");
+      dot.className = `dot ${d.online ? "online" : "offline"}`;
+
+      const info = document.createElement("div");
+      info.className = "device-info";
+      const nameEl = document.createElement("div");
+      nameEl.className = "device-name";
+      nameEl.textContent = d.name;
+      const meta = document.createElement("div");
+      meta.className = "device-meta";
+      meta.textContent = `${d.online ? "çevrimiçi" : "çevrimdışı"} · eşleşti: ${fmtTime(d.paired_at)}`;
+      info.appendChild(nameEl);
+      info.appendChild(meta);
+
+      const btn = document.createElement("button");
+      btn.className = "btn small danger";
+      btn.type = "button";
+      btn.textContent = "Kaldır";
+      btn.addEventListener("click", () => removeDevice(d.id, d.name));
+
+      li.appendChild(dot);
+      li.appendChild(info);
+      li.appendChild(btn);
+      deviceListEl.appendChild(li);
+    }
+  }
+
+  async function loadDevices() {
+    if (!deviceListEl) return;
+    try {
+      const r = await fetch("/api/devices");
+      if (!r.ok) return;
+      const data = await r.json();
+      renderDevices(data.devices || []);
+    } catch (e) {
+      console.warn("[pair] loadDevices failed:", e);
+    }
+  }
+
+  async function removeDevice(id, name) {
+    if (!confirm(`"${name}" cihazı kaldırılsın mı?`)) return;
+    try {
+      await fetch(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" });
+    } catch (e) {
+      console.warn("[pair] removeDevice failed:", e);
+    }
+    loadDevices();
+  }
+
   // ------------------------------------------------ flow
 
   async function main() {
     const token = location.hash.replace(/^#/, "").trim();
+    const codeLabel = document.getElementById("code-label");
+    const codeQrNote = document.getElementById("code-qr-note");
+    const pairCardDesc = document.getElementById("pair-card-desc");
     nameInput.value = savedName();
+    loadDevices();
 
     if (token) {
       showStatus("pending", "QR token bulundu. Cihaz adını girip 'Eşleş'e bas.");
-      // Ask for the name first (QR alone carries no identity);
-      // redeem happens on submit with both token and name.
       pendingToken = token;
       codeInput.disabled = true;
-      codeInput.placeholder = "QR ile — kod gerekmiyor";
+      codeInput.hidden = true;
+      codeInput.placeholder = "";
+      if (codeLabel) codeLabel.hidden = true;
+      if (codeQrNote) codeQrNote.hidden = false;
+      if (pairCardDesc) pairCardDesc.textContent = "QR ile geldin; cihazına bir isim verip Eşleş'e bas.";
       showManual();
       return;
     }
 
     // No token: manual 6-digit code path.
+    codeInput.disabled = false;
+    codeInput.hidden = false;
+    codeInput.placeholder = "000000";
+    if (codeLabel) codeLabel.hidden = false;
+    if (codeQrNote) codeQrNote.hidden = true;
     showStatus("pending", "Kodu gir.");
     showManual();
   }
