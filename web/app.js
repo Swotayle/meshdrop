@@ -1033,7 +1033,81 @@
       list.style.width = "100%";
       panel.appendChild(list);
     }
+    initIncomingBulkControls();
     return list;
+  }
+
+  let autoAcceptSession = false;
+
+  function initIncomingBulkControls() {
+    const acceptAllBtn = document.getElementById("btn-accept-all");
+    if (acceptAllBtn && !acceptAllBtn.dataset.bound) {
+      acceptAllBtn.dataset.bound = "1";
+      acceptAllBtn.addEventListener("click", acceptAllIncoming);
+    }
+    const autoCb = document.getElementById("auto-accept-session");
+    if (autoCb && !autoCb.dataset.bound) {
+      autoCb.dataset.bound = "1";
+      autoCb.addEventListener("change", () => {
+        autoAcceptSession = !!autoCb.checked;
+        if (autoAcceptSession) acceptAllIncoming();
+        updateIncomingBulkBar();
+      });
+    }
+  }
+
+  function updateIncomingBulkBar() {
+    const bar = document.getElementById("incoming-bulk-actions");
+    const acceptAllBtn = document.getElementById("btn-accept-all");
+    const autoCb = document.getElementById("auto-accept-session");
+    if (autoCb) autoCb.checked = autoAcceptSession;
+    let pendingCount = 0;
+    for (const entry of incomingTransfers.values()) {
+      if (!entry.accepted && !entry.userRejected) pendingCount += 1;
+    }
+    if (acceptAllBtn) {
+      acceptAllBtn.style.display = pendingCount > 0 ? "inline-block" : "none";
+      acceptAllBtn.disabled = pendingCount === 0;
+      acceptAllBtn.textContent = pendingCount > 1 ? `Tümünü Kabul Et (${pendingCount})` : "Tümünü Kabul Et";
+    }
+    if (bar) {
+      bar.style.display = incomingTransfers.size > 0 ? "flex" : "none";
+    }
+  }
+
+  function acceptIncomingEntry(entry) {
+    if (!entry || entry.accepted || entry.userRejected || !entry.transfer) return false;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      onIncomingEntryError(entry, new Error("WebSocket bağlantısı açık değil."));
+      return false;
+    }
+    try {
+      entry.accepted = true;
+      entry.transfer.accept();
+      entry.acceptBtn.style.display = "none";
+      entry.rejectBtn.style.display = "none";
+      entry.cancelBtn.style.display = "inline-block";
+      const sizeLabel = entry.file_size < 1024 ? entry.file_size + " B" : Math.round(entry.file_size / 1024) + " KB";
+      entry.titleEl.textContent = `${entry.file_name} (${sizeLabel})`;
+      entry.statusEl.textContent = "Alınıyor…";
+      updateIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
+      updateIncomingBulkBar();
+      return true;
+    } catch (e) {
+      entry.accepted = false;
+      console.error("[M3] accept failed:", e);
+      onIncomingEntryError(entry, e);
+      return false;
+    }
+  }
+
+  function acceptAllIncoming() {
+    for (const entry of incomingTransfers.values()) {
+      if (!entry.accepted && !entry.userRejected) {
+        acceptIncomingEntry(entry);
+      }
+    }
+    updateIncomingBulkBar();
   }
 
   function hideLegacySingleIncomingControls() {
@@ -1062,6 +1136,7 @@
         entry.cardEl.parentNode.removeChild(entry.cardEl);
       }
       incomingTransfers.delete(transferId);
+      updateIncomingBulkBar();
       if (incomingTransfers.size === 0 && !activeTransfer) {
         setTransferPanelIdle();
       }
@@ -1150,6 +1225,7 @@
       file_name: fileName,
       file_size: fileSize,
       progress: 0,
+      accepted: false,
       userRejected: false,
       transfer: null,
       cardEl,
@@ -1196,25 +1272,9 @@
     if (sendActions) sendActions.style.display = "none";
     if (incomingPanel) incomingPanel.style.display = "";
     setTransferInfo(`${incomingTransfers.size} gelen dosya (${fileName})`);
+    updateIncomingBulkBar();
 
-    acceptBtn.onclick = () => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        onIncomingEntryError(entry, new Error("WebSocket bağlantısı açık değil."));
-        return;
-      }
-      try {
-        entry.transfer.accept();
-        acceptBtn.style.display = "none";
-        rejectBtn.style.display = "none";
-        cancelBtn.style.display = "inline-block";
-        titleEl.textContent = `${fileName} (${sizeLabel})`;
-        statusEl.textContent = "Alınıyor…";
-        updateIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
-      } catch (e) {
-        console.error("[M3] accept failed:", e);
-        onIncomingEntryError(entry, e);
-      }
-    };
+    acceptBtn.onclick = () => acceptIncomingEntry(entry);
 
     rejectBtn.onclick = () => {
       entry.userRejected = true;
@@ -1230,8 +1290,13 @@
       statusEl.textContent = "Reddedildi.";
       acceptBtn.style.display = "none";
       rejectBtn.style.display = "none";
+      updateIncomingBulkBar();
       removeIncomingEntryLater(transferId, 1500);
     };
+
+    if (autoAcceptSession) {
+      acceptIncomingEntry(entry);
+    }
 
     cancelBtn.onclick = () => cancelIncomingTransfer(transferId);
   }

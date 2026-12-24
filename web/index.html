@@ -64,6 +64,13 @@
         <!-- Gelen dosya bölümü: tekil accept / reddet / iptal -->
         <div id="incoming-panel" style="display:none;">
           <h3>Gelen Dosya</h3>
+          <div class="transfer-actions" id="incoming-bulk-actions" style="display:none;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <button id="btn-accept-all" class="btn small" type="button">Tümünü Kabul Et</button>
+            <label for="auto-accept-session" class="muted" style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;cursor:pointer;">
+              <input type="checkbox" id="auto-accept-session" />
+              Bu oturumda otomatik kabul et
+            </label>
+          </div>
           <div id="transfer-info-detail" class="muted"></div>
           <div class="transfer-actions" id="incoming-actions">
             <button id="transfer-accept" class="btn" type="button">Kabul Et</button>
@@ -93,6 +100,6 @@
   <!-- M3.0a: pure-JS SHA-256 + transfer state machine -->
   <script src="sha256.js"></script>
   <script src="transfer.js"></script>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

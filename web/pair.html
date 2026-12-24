@@ -37,6 +37,18 @@
       </ul>
     </section>
 
+    <section class="card" id="pair-incoming-bulk-card" style="display:none;">
+      <h2>Gelen Dosyalar</h2>
+      <div class="transfer-actions" id="pair-incoming-bulk-actions" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <button id="pair-btn-accept-all" class="btn small" type="button">Tümünü Kabul Et</button>
+        <label for="pair-auto-accept-session" class="muted" style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;cursor:pointer;">
+          <input type="checkbox" id="pair-auto-accept-session" />
+          Bu oturumda otomatik kabul et
+        </label>
+      </div>
+      <div id="pair-incoming-list" style="display:flex;flex-direction:column;gap:10px;width:100%;"></div>
+    </section>
+
     <section class="card" id="pair-send-card">
       <h2>Dosya Gönder</h2>
       <div class="transfer-section">
@@ -69,6 +81,6 @@
   <!-- M3: pure-JS SHA-256 + transfer state machine for incoming offers on /pair -->
   <script src="sha256.js"></script>
   <script src="transfer.js"></script>
-  <script src="pair.js?v=5"></script>
+  <script src="pair.js?v=6"></script>
 </body>
 </html>
