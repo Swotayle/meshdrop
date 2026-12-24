@@ -1,15 +1,12 @@
 import asyncio
 import base64
 import hashlib
-import hmac
 import json
 import os
 import re
 import socket
 import sys
-import threading
 import time
-import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -48,7 +45,7 @@ def emit_transfer_event(
     size_bytes: int,
     sha256_verified: bool,
 ) -> None:
-    """Log a transfer event or POST it asynchronously to an optional webhook."""
+    """Write a transfer event as one local JSON log line."""
     if event not in ("transfer.completed", "transfer.failed"):
         raise ValueError(f"unsupported transfer event: {event}")
 
@@ -60,38 +57,7 @@ def emit_transfer_event(
         "sha256_verified": bool(sha256_verified),
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    webhook_url = os.environ.get("MESHDROP_EVENT_WEBHOOK_URL", "").strip()
-    if not webhook_url:
-        print(body.decode("utf-8"), flush=True)
-        return
-
-    headers = {"Content-Type": "application/json"}
-    secret = os.environ.get("MESHDROP_EVENT_WEBHOOK_SECRET", "")
-    if secret:
-        signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-        headers["X-MeshDrop-Signature"] = f"sha256={signature}"
-
-    def post_event() -> None:
-        try:
-            request = urllib.request.Request(webhook_url, data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(request, timeout=2):
-                pass
-        except Exception as exc:
-            print(
-                f"[transfer-event] webhook failed transfer_id={payload['transfer_id']} "
-                f"error={type(exc).__name__}: {exc}",
-                flush=True,
-            )
-
-    try:
-        threading.Thread(target=post_event, name="meshdrop-transfer-event", daemon=True).start()
-    except Exception as exc:
-        print(
-            f"[transfer-event] webhook dispatch failed transfer_id={payload['transfer_id']} "
-            f"error={type(exc).__name__}: {exc}",
-            flush=True,
-        )
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
 PROTOCOL_NAME = b"Noise_XX_25519_ChaChaPoly_SHA256"
 
 # Canonical handshake phase enum (M2.1)
