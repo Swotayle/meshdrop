@@ -11,7 +11,7 @@ MeshDrop, aynı yerel ağdaki cihazlar arasında tarayıcı üzerinden dosya akt
   <img src="docs/screenshots/meshdrop-connected.png" width="350" alt="MeshDrop PC panelinin bağlı durumu ve cihaz seçimi" />
 </p>
 
-Görüntülerdeki eşleşme QR/kodları süreliydi ve artık geçersizdir. Cihaz adı, video adı ve yerel IP paylaşım öncesinde gizlenmiştir.
+Görüntülerdeki eşleşme QR/kodu, cihaz adı, video adı ve yerel IP paylaşım öncesinde gizlenmiştir.
 
 ## Özellikler
 
