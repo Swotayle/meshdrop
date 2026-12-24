@@ -249,6 +249,8 @@
         name: "PC Panel",
       }));
       loadDevices();
+      // Bağlantı geri geldiğinde aktif aktarımları kaldığı parçasından devam ettir.
+      resumeStalledTransfers();
     };
 
     ws.onmessage = (ev) => {
@@ -310,10 +312,17 @@
 
     ws.onclose = (ev) => {
       console.warn("[ws] bağlantı kapandı:", WS_URL, ev.code, ev.reason || "");
-      setBadge("disconnected", "DISCONNECTED");
+      setBadge("disconnected", "BAĞLANTI KOPTU, yeniden bağlanılıyor…");
       clearOfferTimer();
+      // Aktif aktarımları bağlantı kopması sonucu TAMAMEN İPTAL ETME.
+      // Sink'leri temizleme, activeTransfer'ı sıfırlama (onTransferError çağırma).
+      // Yalnızca beklemeye al; yeniden bağlanıldığı zaman kaldığı parçadan devam eder.
       if (activeTransfer) {
-        onTransferError(new Error(`WebSocket bağlantısı kapandı (kod=${ev.code}).`));
+        setTransferInfo("Bağlantı koptu, aktarım beklemede: " + (activeTransfer.file_name || "dosya"));
+      }
+      // Gelen aktarımların donma zamanlayıcılarını durdur (yeniden bağlanınca sıfırlanacak).
+      for (const entry of incomingTransfers.values()) {
+        clearEntryStallTimer(entry);
       }
       scheduleReconnect();
     };
@@ -777,8 +786,10 @@
         break;
       }
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        failBatchItem(item, "WebSocket bağlantısı kesildi, gönderim durduruldu.");
-        return;
+        // Bağlantı kopmuşsa gönderimi hemen başarısız İLME, yeniden bağlanılmasını bekle.
+        // item.status === "sending" kalır ve pomba ws açık olduğunda kaldığı yerden devam eder.
+        await sleep(250);
+        continue;
       }
       if (transfer.state === "offering") {
         if (Date.now() - offerStartedAt > 45000) {
@@ -895,6 +906,75 @@
     return true;
   }
 
+// Bir transfer'ın offer çerçevesini yeniden gönder (WS kopması sonrası senkronizasyon için).
+// Transfer nesnesinin kendi durumunu bozmadan sadece oferta çerçevesini yollar.
+function sendOfferFrame(transfer, targetDeviceId) {
+  if (!transfer || !transfer.transfer_id) return false;
+  const offer = {
+    type: "offer",
+    transfer_id: transfer.transfer_id,
+    file_name: transfer.file_name || "dosya",
+    rel_path: transfer.rel_path || transfer.file_name || "dosya",
+    file_size: transfer.file_size || 0,
+    chunk_count: transfer.chunk_count || 0,
+    sha256: transfer.sha256 || null,
+    mime_type: transfer.mime_type || "application/octet-stream",
+    ts: transfer.ts || Date.now(),
+    supports: transfer._supportsAck ? ["ack", "resume"] : [],
+  };
+  return sendTransferFrame(offer, targetDeviceId);
+}
+
+// Bağlantı kesildiği zaman beklemeye alınan aktif aktarımları, yeniden bağlanıldığında
+// kaldığı parçadan devam ettirir. M4 ACK/onay penceresi zaten gitmeyen parçaları takip eder;
+// burada yalnızca sunucu/istemci tarafını yeniden senkronize etmek için offer/accept'i tekrar yollar.
+function resumeStalledTransfers() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+  // 1) Tekli/aktif gönderim transferi (direction === "send")
+  if (activeTransfer && activeTransfer.direction === "send") {
+    const t = activeTransfer;
+    if (t.state === "offering" || t.state === "transferring") {
+      // Gönderici hâlâ onay beliyorsa veya parçalar devam ediyorsa offer'ı tekrar yalıyor.
+      // Alıcı tarafındaki transfer zaten haritada ve offer'ı sıfırlamıyor (duplicate guard),
+      // ancak offer'ı tekrar alıp accept'i yeniden gönderebilir.
+      sendOfferFrame(t, t._peerId);
+      if (t.state === "transferring" && !sendPumpActive) {
+        pumpSendChunks();
+      }
+    }
+  }
+
+  // 2) Batch kuyruğundaki "sending" öğeleri: pombaları (pumpItem) zaten ws açık olunca
+  // devam eder; sadece offer'ı tekrar göndererek alıcıyı uyandır.
+  for (const item of batchQueue) {
+    if (item.status === "sending" && item.transfer && item.peerId) {
+      sendOfferFrame(item.transfer, item.peerId);
+      // pumpItem zaten döngüde ws açıkça bekliyor; burada tekrar çağırmaya gerek yok.
+    }
+  }
+
+  // 3) Gelen aktarımlar: eksik parça varsa alıcı tarafından file_resume ile devam istemesi.
+  for (const entry of incomingTransfers.values()) {
+    const t = entry && entry.transfer;
+    if (!t || t.direction !== "recv") continue;
+    if (entry.accepted && t.state === "transferring" && t._received < t.chunk_count) {
+      // Eksik parça listesini iste (M4 resume). Göndericinin onFileResumeInfo'dan devam eder.
+      try {
+        sendTransferFrame({ type: "file_resume", transfer_id: t.transfer_id, ts: Date.now() }, entry.peerId);
+      } catch {}
+      // Donma zamanlayıcısını yeniden başlat.
+      clearEntryStallTimer(entry);
+      entry._stallTimer = setTimeout(() => {
+        if (entry.transfer && entry.transfer._received === 0 && !entry.userRejected &&
+            (entry.transfer.state === "transferring" || entry.transfer.state === "receiving" || entry.transfer.state === "idle")) {
+          onIncomingEntryError(entry, new Error("Zaman aşımı: karşı taraftan veri gelmedi."));
+        }
+      }, 30000);
+    }
+  }
+}
+
   function updateProgress(loaded, total) {
     const bar = document.getElementById("transfer-progress");
     const pct = document.getElementById("transfer-pct");
@@ -980,8 +1060,8 @@
   }
 
   const M4_SUPPORTS = ["ack", "resume"];
-  const M4_WINDOW = 8;
-  const M4_BUFFERED_THRESHOLD = 1024 * 1024;
+  const M4_WINDOW = 32;
+  const M4_BUFFERED_THRESHOLD = 4 * 1024 * 1024;
   let sendPumpActive = false;
 
   function peerSupportsM4(msg) {
@@ -1178,6 +1258,16 @@
     if (!transferId) return;
     // Duplicate offer for an already-tracked transfer_id must not reset its UI or state.
     if (incomingTransfers.has(transferId)) {
+      // WS kopması sonrası gönderici tekrar offer gönderebilir (resume senkronizasyonu).
+      // Mevcut aktarımı bozmadan, alıcı hâlâ RECEIVING durumundaysa accept'i tekrar gönder.
+      const entry = incomingTransfers.get(transferId);
+      const t = entry && entry.transfer;
+      if (t && t.state === Transfer.STATE_RECEIVING && ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          const acceptFrame = t.accept();
+          if (acceptFrame) sendTransferFrame(acceptFrame, entry.peerId);
+        } catch {}
+      }
       return;
     }
 
@@ -1420,8 +1510,10 @@
           break;
         }
         if (!ws || ws.readyState !== WebSocket.OPEN) {
-          onTransferError(new Error("WebSocket bağlantısı kesildi, gönderim durduruldu."));
-          return;
+          // Bağlantı kopmuşsa hemen hata verme, yeniden bağlanılmasını bekle.
+          // sendPumpActive true kalır; ws açıldığında döngü kaldığı yerden devam eder.
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          continue;
         }
         const inFlight = t._nextIndex - t._ackedUpTo - 1;
         if (t._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {

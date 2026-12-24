@@ -93,6 +93,15 @@
            hex.slice(20).join('');
   }
 
+  // Lightweight timing marks for diagnosing video-transfer wait times.
+  // Emits console lines like: [M4-timing] offer_sha256=1234ms
+  function _mark(label, start) {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      var ms = (performance.now() - start).toFixed(0);
+      console.log('[M4-timing] ' + label + '=' + ms + 'ms');
+    }
+  }
+
   function base64Encode(bytes) {
     if (typeof btoa !== 'undefined') {
       var bin = '';
@@ -184,7 +193,7 @@
   };
   IndexedDbSink.prototype.open = function (meta) {
     var self = this;
-    if (meta && meta.transfer_id) self._transferId = String(meta.transfer_id);
+    if (meta && meta.transfer_id) self._transferId = String(meta.transferId || meta.transfer_id);
     if (self._db) return Promise.resolve(meta);
     self._openPromise = new Promise(function (resolve, reject) {
       if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB yok')); return; }
@@ -198,23 +207,18 @@
     });
     return self._openPromise;
   };
+  // --- write batching: accumulate chunk writes, flush in a single IDB transaction
+  IndexedDbSink.prototype._writeQueue = null;
+  IndexedDbSink.prototype._writeTimer = null;
+  IndexedDbSink.prototype._flushMs = 50; // flush batch every 50 ms or when queue reaches 16 chunks
+  IndexedDbSink.prototype._flushMax = 16;
   IndexedDbSink.prototype.write = function (index, bytes) {
     var self = this;
-    var p = self._ensureDb().then(function () {
-      return new Promise(function (resolve, reject) {
-        var tx = self._db.transaction([self._store], 'readwrite');
-        var store = tx.objectStore(self._store);
-        var r = store.put({
-          id: self._key(index),
-          transfer_id: self._transferId,
-          index: index,
-          data: bytes
-        });
-        tx.oncomplete = function () { resolve(); };
-        tx.onerror = function () { reject(tx.error || r.error || new Error('IndexedDB write error')); };
-        tx.onabort = function () { reject(tx.error || new Error('IndexedDB write aborted')); };
-        r.onerror = function () { reject(r.error); };
-      });
+    if (!self._writeQueue) self._writeQueue = [];
+    self._writeQueue.push({ index: index, bytes: bytes });
+    var p = new Promise(function (resolve, reject) {
+      self._writeQueue[self._writeQueue.length - 1]._resolve = resolve;
+      self._writeQueue[self._writeQueue.length - 1]._reject = reject;
     });
     self._pendingWrites.push(p);
     var cleanup = function () {
@@ -222,7 +226,77 @@
       if (idx !== -1) self._pendingWrites.splice(idx, 1);
     };
     p.then(cleanup, cleanup);
+    self._scheduleFlush();
     return p;
+  };
+  IndexedDbSink.prototype._scheduleFlush = function () {
+    var self = this;
+    if (self._writeTimer) return;
+    if (self._writeQueue && self._writeQueue.length >= self._flushMax) {
+      self._flushWrites();
+      return;
+    }
+    self._writeTimer = setTimeout(function () {
+      self._writeTimer = null;
+      self._flushWrites();
+    }, self._flushMs);
+  };
+  IndexedDbSink.prototype._flushWrites = function () {
+    var self = this;
+    if (!self._writeQueue || self._writeQueue.length === 0) return;
+    var batch = self._writeQueue;
+    self._writeQueue = [];
+    self._writeTimer = null;
+    var _idbStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
+    self._ensureDb().then(function () {
+      return new Promise(function (resolve, reject) {
+        try {
+          var tx = self._db.transaction([self._store], 'readwrite');
+          var store = tx.objectStore(self._store);
+          for (var i = 0; i < batch.length; i++) {
+            var entry = batch[i];
+            store.put({
+              id: self._key(entry.index),
+              transfer_id: self._transferId,
+              index: entry.index,
+              data: entry.bytes
+            });
+          }
+          tx.oncomplete = function () {
+            var _idbMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+              ? (performance.now() - _idbStart).toFixed(0) : '?';
+            console.log('[M4-timing] idb_batch_write=' + _idbMs + 'ms chunks=' + batch.length);
+            for (var i = 0; i < batch.length; i++) {
+              if (batch[i]._resolve) batch[i]._resolve();
+            }
+            resolve();
+          };
+          tx.onerror = function () {
+            var err = tx.error || new Error('IndexedDB batch write error');
+            for (var i = 0; i < batch.length; i++) {
+              if (batch[i]._reject) batch[i]._reject(err);
+            }
+            reject(err);
+          };
+          tx.onabort = function () {
+            var err = tx.error || new Error('IndexedDB batch write aborted');
+            for (var i = 0; i < batch.length; i++) {
+              if (batch[i]._reject) batch[i]._reject(err);
+            }
+            reject(err);
+          };
+        } catch (e) {
+          for (var i = 0; i < batch.length; i++) {
+            if (batch[i]._reject) batch[i]._reject(e);
+          }
+          reject(e);
+        }
+      });
+    }).catch(function (e) {
+      for (var i = 0; i < batch.length; i++) {
+        if (batch[i]._reject) batch[i]._reject(e);
+      }
+    });
   };
   IndexedDbSink.prototype.readAll = function () {
     var self = this;
@@ -423,6 +497,8 @@
     this.sha256 = null;
     this.mime_type = null;
     this.ts = 0;
+    this._sendStart = 0; // performance.now() when sender starts streaming chunks
+    this._recvStart = 0; // performance.now() when receiver gets first chunk
 
     // Receiver-side reassembly via sink
     this._received = 0;
@@ -576,6 +652,7 @@
     var self = this;
     var offer = this.createOffer(file);
     if (!offer) return this._fail('offer rejected');
+    var _offerStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
 
     if (this._streaming) {
       // Compute whole-file SHA-256 by streaming File.slice chunks (O(1) RAM).
@@ -591,6 +668,7 @@
             offer.sha256 = self.sha256;
             self._hash = hash;
             self._sendOfferFrame(offer);
+            _mark('offer_sha256', _offerStart);
             resolve(offer);
             return;
           }
@@ -605,6 +683,7 @@
       });
     }
     this._sendOfferFrame(offer);
+    _mark('offer_sync', _offerStart);
     return offer;
   };
 
@@ -653,11 +732,18 @@
       }
       // No ACKs in the basic flow: once the complete frame is dispatched the
       // sender transfer is done.
-      if (this._sentComplete) this.state = STATE_COMPLETED;
+      if (this._sentComplete) {
+        this.state = STATE_COMPLETED;
+        var _start = this._sendStart || 0;
+        _mark('send_total', _start);
+      }
       return null;
     }
 
     var index = this._nextIndex++;
+    if (this._sendStart === 0) {
+      this._sendStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
+    }
 
     function build(chunkBytes) {
       if (!chunkBytes) return null;
@@ -816,6 +902,7 @@
 
     var readResult = this._sink.readAll();
     var self = this;
+    var _finalizeStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
     var done = function (data) {
       if (self.state === STATE_COMPLETED || self.state === STATE_INVALID) return;
       if (!data || data.length !== self.file_size) {
@@ -833,6 +920,7 @@
         return;
       }
       var actual = sha256HexOf(data);
+      _mark('finalize_sha256', _finalizeStart);
       if (self.sha256 && actual !== self.sha256) {
         // Overall hash mismatch => M4 INVALID (not delivered / not served).
         self.state = STATE_INVALID;
@@ -848,6 +936,8 @@
         return;
       }
       self.state = STATE_COMPLETED;
+      var _recvStart = self._recvStart || 0;
+      _mark('recv_total', _recvStart);
       if (self._onComplete) self._onComplete({
         transfer_id: self.transfer_id,
         file_name: self.file_name,
@@ -881,6 +971,7 @@
     if (this.state === STATE_RECEIVING || this.state === STATE_IDLE) {
       // Treat first chunk as implicit accept
       this.state = STATE_TRANSFERRING;
+      this._recvStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
     }
     if (this.state !== STATE_TRANSFERRING) {
       return this._fail('unexpected state ' + this.state);

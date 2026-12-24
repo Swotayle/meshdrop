@@ -809,16 +809,22 @@ def finalize_verified_file(
     target_dir.mkdir(parents=True, exist_ok=True)
     if not temp_path.exists():
         return {"ok": False, "status": "missing", "path": None}
+    _t0 = time.monotonic()
     h = hashlib.sha256()
     with temp_path.open("rb") as f:
         for block in iter(lambda: f.read(65536), b""):
             h.update(block)
+    _t_sha = time.monotonic() - _t0
     actual = h.hexdigest()
     if expected_sha256 and actual.lower() != expected_sha256.strip().lower():
         invalid_path = mark_invalid(temp_path)
         cleanup_partial(transfer_id)
         if transfer_id in _transfers:
             _transfers[transfer_id]["status"] = "invalid"
+        print(
+            f"[transfer] {transfer_id} hash_mismatch sha256_verify_ms={_t_sha*1000:.0f} "
+            f"actual={actual} expected={expected_sha256}"
+        )
         return {"ok": False, "status": "invalid", "path": str(invalid_path), "sha256": actual}
     if rel_path:
         dest = safe_download_path_rel(target_dir, rel_path)
@@ -829,7 +835,13 @@ def finalize_verified_file(
     cleanup_partial(transfer_id)
     if transfer_id in _transfers:
         _transfers[transfer_id]["status"] = "completed"
+    _t1 = time.monotonic()
     _run_transcode_hook_safe(dest)
+    _t_transcode = time.monotonic() - _t1
+    print(
+        f"[transfer] {transfer_id} completed sha256_verify_ms={_t_sha*1000:.0f} "
+        f"transcode_ms={_t_transcode*1000:.0f} path={dest}"
+    )
     return {"ok": True, "status": "completed", "path": str(dest), "sha256": actual}
 
 

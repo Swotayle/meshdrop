@@ -321,6 +321,8 @@
       console.log("[SEQ] hello-sent");
       showStatus("pending", "Sunucuya bağlanıldı, eşleşme onayı bekleniyor…");
       loadDevices();
+      // Bağlantı geri geldiğinde beklemedeki batch öğelerini tekrar dene.
+      pairResumeAfterReconnect();
     };
 
     ws.onmessage = (ev) => {
@@ -406,13 +408,15 @@
 
     ws.onclose = (ev) => {
       console.warn("[M2] ws closed:", ev.code, ev.reason);
-      if (activeTransfer && activeTransfer.direction === "send") {
-        resetSendUi(`Bağlantı kapandı (${ev.code}).`);
-      }
-      // Eşleşme/handshake aşamasında bağlantı koptuysa kullanıcıya net bilgi ver.
+      // Bağlantı kopması sonucu aktif gönderim transferini TAMAMEN İPTAL ETME.
+      // resetSendUi activeTransfer'ı sıfırlar ve ilerleme çubuğunu temizler; bunu
+      // bağlantı kopmasında yapmama, yeniden bağlanıldığında kaldığı yerden devam edilsin.
       if (noiseState.phase === PHASE_INIT || !pairedDeviceId) {
         showStatus("error", `Bağlantı kapandı (${ev.code}), eşleşme tamamlanamadı.`);
+      } else if (activeTransfer && activeTransfer.direction === "send") {
+        showStatus("pending", "Bağlantı koptu, aktarım beklemede: " + (activeTransfer.file_name || "dosya"));
       }
+      // Eşleşme/handshake aşamasındaki durum mesajı zaten üstte verilmiştir.
     };
   }
 
@@ -810,8 +814,8 @@
   }
 
   const M4_SUPPORTS = ["ack", "resume"];
-  const M4_WINDOW = 8;
-  const M4_BUFFERED_THRESHOLD = 1024 * 1024;
+  const M4_WINDOW = 32;
+  const M4_BUFFERED_THRESHOLD = 4 * 1024 * 1024;
 
   function peerSupportsM4(msg) {
     return Array.isArray(msg && msg.supports) &&
@@ -1384,9 +1388,10 @@
         break;
       }
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        pairFailBatchItem(item, "WebSocket bağlantısı kesildi.");
-        pairResetSendProgress();
-        return;
+        // Bağlantı kopmuşsa öğeyi başarısız ilme; yeniden bağlanılmasını bekle.
+        // item.status === "sending" korunur, pomba ws açık olduğunda kaldığı yerden devam eder.
+        await pairSleep(250);
+        continue;
       }
       if (transfer.state === "offering") {
         if (Date.now() - offerStartedAt > 45000) {
@@ -1426,8 +1431,11 @@
 
   async function pairStartBatchItem(item) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      pairFailBatchItem(item, "WebSocket bağlantısı açık değil.");
-      pairResetSendProgress();
+      // Bağlantı yoksa öğeyi başarısız ilme; yeniden bağlanılmasını bekle.
+      // pairBatchRunning'ı geri al ve öğeyi "queued" olarak bırak; ws açıldığında
+      // pairResumeAfterReconnect → pairBatchPump tekrar dener.
+      pairBatchRunning = Math.max(0, pairBatchRunning - 1);
+      pairBatchRender();
       return;
     }
     item.status = "sending";
@@ -1514,6 +1522,43 @@
       pairSendProgFill.style.width = `${avg}%`;
       pairSendPct.textContent = `${avg}%`;
     }
+  }
+
+// Bağlantı kopması sonrası yeniden bağlanıldığında, "sending" durumunda kalan batch
+  // öğelerinin offer'ını tekrar gönderir ve kuyruk pombasını tetikler ki aktarım
+  // kaldığı yerden devam edebilir (Transfer durumu ve _nextIndex/_ackedUpTo korunur).
+  function pairResumeAfterReconnect() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    let anySending = false;
+    for (const item of pairBatchQueue) {
+      if (item.status === "sending" && item.transfer && item.peerId) {
+        anySending = true;
+        try {
+          const offer = {
+            type: "offer",
+            transfer_id: item.transfer.transfer_id,
+            file_name: item.transfer.file_name || item.file.name,
+            rel_path: item.transfer.rel_path || item.rel_path,
+            file_size: item.transfer.file_size || item.file.size,
+            chunk_count: item.transfer.chunk_count || 0,
+            sha256: item.transfer.sha256 || null,
+            mime_type: item.transfer.mime_type || item.file.type || "application/octet-stream",
+            ts: item.transfer.ts || Date.now(),
+            supports: M4_SUPPORTS,
+          };
+          if (ws.readyState === WebSocket.OPEN) {
+            const f = { ...offer, to_device_id: item.peerId, from_device_id: pairedDeviceId || deviceId() };
+            ws.send(JSON.stringify(f));
+            console.log("[pair] resume re-sent offer:", item.transfer.transfer_id);
+          }
+        } catch (e) {
+          console.warn("[pair] resume re-send offer failed:", e);
+        }
+      }
+    }
+    // Pump'ı tetikle: ws açık olduğunda pairPumpItem döngüleri kaldığı yerden devam eder.
+    pairBatchPump();
+    if (anySending && pairSendProgWrap) pairSendProgWrap.style.display = "flex";
   }
 
   function pairCancelBatchItem(id) {
