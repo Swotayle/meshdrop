@@ -1,15 +1,19 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
 import socket
 import sys
+import threading
 import time
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -35,6 +39,59 @@ M4_RELAY_TYPES = (
     "file_resume",
     "file_resume_info",
 )
+
+
+def emit_transfer_event(
+    event: str,
+    transfer_id: str,
+    file_name: str,
+    size_bytes: int,
+    sha256_verified: bool,
+) -> None:
+    """Log a transfer event or POST it asynchronously to an optional webhook."""
+    if event not in ("transfer.completed", "transfer.failed"):
+        raise ValueError(f"unsupported transfer event: {event}")
+
+    payload = {
+        "event": event,
+        "transfer_id": str(transfer_id),
+        "file_name": str(file_name or "unknown"),
+        "size_bytes": max(0, int(size_bytes or 0)),
+        "sha256_verified": bool(sha256_verified),
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    webhook_url = os.environ.get("MESHDROP_EVENT_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        print(body.decode("utf-8"), flush=True)
+        return
+
+    headers = {"Content-Type": "application/json"}
+    secret = os.environ.get("MESHDROP_EVENT_WEBHOOK_SECRET", "")
+    if secret:
+        signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        headers["X-MeshDrop-Signature"] = f"sha256={signature}"
+
+    def post_event() -> None:
+        try:
+            request = urllib.request.Request(webhook_url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(request, timeout=2):
+                pass
+        except Exception as exc:
+            print(
+                f"[transfer-event] webhook failed transfer_id={payload['transfer_id']} "
+                f"error={type(exc).__name__}: {exc}",
+                flush=True,
+            )
+
+    try:
+        threading.Thread(target=post_event, name="meshdrop-transfer-event", daemon=True).start()
+    except Exception as exc:
+        print(
+            f"[transfer-event] webhook dispatch failed transfer_id={payload['transfer_id']} "
+            f"error={type(exc).__name__}: {exc}",
+            flush=True,
+        )
 PROTOCOL_NAME = b"Noise_XX_25519_ChaChaPoly_SHA256"
 
 # Canonical handshake phase enum (M2.1)
@@ -823,7 +880,9 @@ def finalize_verified_file(
     target_dir = base_dir or DOWNLOADS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
     if not temp_path.exists():
+        emit_transfer_event("transfer.failed", transfer_id, final_name, 0, False)
         return {"ok": False, "status": "missing", "path": None}
+    size_bytes = temp_path.stat().st_size
     _t0 = time.monotonic()
     h = hashlib.sha256()
     with temp_path.open("rb") as f:
@@ -840,6 +899,7 @@ def finalize_verified_file(
             f"[transfer] {transfer_id} hash_mismatch sha256_verify_ms={_t_sha*1000:.0f} "
             f"actual={actual} expected={expected_sha256}"
         )
+        emit_transfer_event("transfer.failed", transfer_id, final_name, size_bytes, False)
         return {"ok": False, "status": "invalid", "path": str(invalid_path), "sha256": actual}
     if rel_path:
         dest = safe_download_path_rel(target_dir, rel_path)
@@ -857,6 +917,7 @@ def finalize_verified_file(
         f"[transfer] {transfer_id} completed sha256_verify_ms={_t_sha*1000:.0f} "
         f"transcode_ms={_t_transcode*1000:.0f} path={dest}"
     )
+    emit_transfer_event("transfer.completed", transfer_id, final_name, size_bytes, True)
     return {"ok": True, "status": "completed", "path": str(dest), "sha256": actual}
 
 
@@ -981,15 +1042,32 @@ async def ws_hub(websocket: WebSocket) -> None:
                         except (OSError, ValueError):
                             pass
                 elif mtype in ("reject", "abort") and tid:
+                    transfer_meta = _transfers.get(tid, {})
                     if tid in _transfers:
                         _transfers[tid]["status"] = "aborted"
                     cleanup_partial(tid)
+                    emit_transfer_event(
+                        "transfer.failed",
+                        tid,
+                        transfer_meta.get("file_name") or "unknown",
+                        transfer_meta.get("file_size") or 0,
+                        False,
+                    )
                 elif mtype == "complete" and tid:
                     if tid in _transfers:
                         _transfers[tid]["status"] = "completed"
                     cleanup_partial(tid)
 
                 sent = await hub.relay_frame(target, msg)
+                if mtype == "complete" and tid and sent > 0:
+                    transfer_meta = _transfers.get(tid, {})
+                    emit_transfer_event(
+                        "transfer.completed",
+                        tid,
+                        transfer_meta.get("file_name") or "unknown",
+                        transfer_meta.get("file_size") or 0,
+                        False,  # The WebSocket relay has not verified the receiver's final hash.
+                    )
                 if mtype == "offer":
                     if sent == 0:
                         online_ids = [d.get("id") for d in hub.online_devices()]
