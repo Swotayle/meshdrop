@@ -893,6 +893,7 @@
 
   function updatePairIncomingEntryProgress(entry, loaded, total) {
     if (!entry) return;
+    if (loaded > 0) clearPairEntryStallTimer(entry);
     const pct = total && isFinite(total) && total > 0 ? Math.round((loaded / total) * 100) : 0;
     if (entry.progWrapEl) entry.progWrapEl.style.display = "flex";
     if (entry.progFillEl) entry.progFillEl.style.width = `${pct}%`;
@@ -912,6 +913,13 @@
     }, delayMs);
   }
 
+  function clearPairEntryStallTimer(entry) {
+    if (entry && entry._stallTimer) {
+      clearTimeout(entry._stallTimer);
+      entry._stallTimer = null;
+    }
+  }
+
   function acceptPairIncomingEntry(entry) {
     if (!entry || entry.accepted || entry.userRejected || !entry.transfer) return false;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -919,15 +927,30 @@
       return false;
     }
     try {
+      const sentFrame = entry.transfer.accept();
+      if (!sentFrame) {
+        entry.statusEl.textContent = "Hata: aktarım hazır değil (durum: " + entry.transfer.state + ").";
+        return false;
+      }
       entry.accepted = true;
       entry.acceptBtn.disabled = true;
       entry.acceptBtn.style.display = "none";
       entry.rejectBtn.disabled = true;
       entry.rejectBtn.style.display = "none";
-      entry.statusEl.textContent = "Kabul gönderildi, bekleniyor…";
+      entry.statusEl.textContent = sentFrame.pending ? "Hazırlanıyor…" : "Kabul gönderildi, bekleniyor…";
       updatePairIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
-      const sentFrame = entry.transfer.accept();
-      console.log("[M3] /pair accept clicked:", sentFrame && sentFrame.transfer_id);
+      clearPairEntryStallTimer(entry);
+      entry._stallTimer = setTimeout(() => {
+        if (entry.transfer && entry.transfer._received === 0 && !entry.userRejected &&
+            (entry.transfer.state === "transferring" || entry.transfer.state === "receiving" || entry.transfer.state === "idle")) {
+          cleanupTransferSink(entry.transfer);
+          entry.statusEl.textContent = "Hata: zaman aşımı — karşı taraftan veri gelmedi.";
+          entry.actionsEl.style.display = "none";
+          if (entry.progWrapEl) entry.progWrapEl.style.display = "none";
+          removePairIncomingEntryLater(entry.transfer_id, 5000);
+        }
+      }, 30000);
+      console.log("[M3] /pair accept clicked:", sentFrame && sentFrame.transfer_id, sentFrame.pending ? "(pending sink)" : "");
       updatePairIncomingBulkBar();
       return true;
     } catch (e) {
@@ -1355,6 +1378,7 @@
   }
 
   async function pairPumpItem(transfer, item) {
+    const offerStartedAt = Date.now();
     while (item.status === "sending" && !item.cancelled) {
       if (transfer.state === "completed" || transfer.state === "aborted" || transfer.state === "failed" || transfer.state === "invalid") {
         break;
@@ -1364,12 +1388,16 @@
         pairResetSendProgress();
         return;
       }
-      const inFlight = transfer._nextIndex - transfer._ackedUpTo - 1;
-      if (transfer._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
+      if (transfer.state === "offering") {
+        if (Date.now() - offerStartedAt > 45000) {
+          pairFailBatchItem(item, "Zaman aşımı: alıcıdan onay gelmedi.");
+          return;
+        }
         await pairSleep(25);
         continue;
       }
-      if (transfer.state === "offering") {
+      const inFlight = transfer._nextIndex - transfer._ackedUpTo - 1;
+      if (transfer._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
         await pairSleep(25);
         continue;
       }

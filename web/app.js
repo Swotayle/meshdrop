@@ -771,6 +771,7 @@
   }
 
   async function pumpItem(transfer, item) {
+    const offerStartedAt = Date.now();
     while (item.status === "sending" && !item.cancelled) {
       if (transfer.state === "completed" || transfer.state === "aborted" || transfer.state === "failed" || transfer.state === "invalid") {
         break;
@@ -779,12 +780,16 @@
         failBatchItem(item, "WebSocket bağlantısı kesildi, gönderim durduruldu.");
         return;
       }
-      const inFlight = transfer._nextIndex - transfer._ackedUpTo - 1;
-      if (transfer._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
+      if (transfer.state === "offering") {
+        if (Date.now() - offerStartedAt > 45000) {
+          failBatchItem(item, "Zaman aşımı: alıcıdan onay gelmedi.");
+          return;
+        }
         await sleep(25);
         continue;
       }
-      if (transfer.state === "offering") {
+      const inFlight = transfer._nextIndex - transfer._ackedUpTo - 1;
+      if (transfer._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
         await sleep(25);
         continue;
       }
@@ -1075,6 +1080,13 @@
     }
   }
 
+  function clearEntryStallTimer(entry) {
+    if (entry && entry._stallTimer) {
+      clearTimeout(entry._stallTimer);
+      entry._stallTimer = null;
+    }
+  }
+
   function acceptIncomingEntry(entry) {
     if (!entry || entry.accepted || entry.userRejected || !entry.transfer) return false;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -1082,15 +1094,27 @@
       return false;
     }
     try {
+      const acceptFrame = entry.transfer.accept();
+      if (!acceptFrame) {
+        const errMsg = "Aktarım hazır değil (durum: " + entry.transfer.state + ").";
+        entry.statusEl.textContent = "Hata: " + errMsg;
+        return false;
+      }
       entry.accepted = true;
-      entry.transfer.accept();
       entry.acceptBtn.style.display = "none";
       entry.rejectBtn.style.display = "none";
       entry.cancelBtn.style.display = "inline-block";
       const sizeLabel = entry.file_size < 1024 ? entry.file_size + " B" : Math.round(entry.file_size / 1024) + " KB";
       entry.titleEl.textContent = `${entry.file_name} (${sizeLabel})`;
-      entry.statusEl.textContent = "Alınıyor…";
+      entry.statusEl.textContent = acceptFrame.pending ? "Hazırlanıyor…" : "Alınıyor…";
       updateIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
+      clearEntryStallTimer(entry);
+      entry._stallTimer = setTimeout(() => {
+        if (entry.transfer && entry.transfer._received === 0 && !entry.userRejected &&
+            (entry.transfer.state === "transferring" || entry.transfer.state === "receiving" || entry.transfer.state === "idle")) {
+          onIncomingEntryError(entry, new Error("Zaman aşımı: karşı taraftan veri gelmedi."));
+        }
+      }, 30000);
       updateIncomingBulkBar();
       return true;
     } catch (e) {
@@ -1119,6 +1143,7 @@
 
   function updateIncomingEntryProgress(entry, loaded, total) {
     if (!entry) return;
+    if (loaded > 0) clearEntryStallTimer(entry);
     const pctVal = total && isFinite(total) && total > 0 ? Math.round((loaded / total) * 100) : 0;
     entry.progress = pctVal;
     if (entry.progWrapEl) entry.progWrapEl.style.display = "flex";

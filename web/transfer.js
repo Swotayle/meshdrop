@@ -427,6 +427,8 @@
     // Receiver-side reassembly via sink
     this._received = 0;
     this._receivedSet = Object.create(null);
+    this._sinkOpenPromise = null;
+    this._pendingAccept = false;
     this._hash = null;      // incremental Sha256 (sender whole-file or receiver)
     this._invalid = false;  // hash mismatch => invalid
 
@@ -740,10 +742,24 @@
       transfer_id: this.transfer_id
     });
     var self = this;
+    this._sinkOpenPromise = null;
+    this._pendingAccept = false;
     if (sinkOpen && typeof sinkOpen.then === 'function') {
+      this._sinkOpenPromise = sinkOpen;
       sinkOpen.then(function () {
+        self._sinkOpenPromise = null;
+        if (self.state === STATE_ABORTED || self.state === STATE_FAILED || self.state === STATE_INVALID) {
+          self._pendingAccept = false;
+          return;
+        }
         self.state = STATE_RECEIVING;
+        if (self._pendingAccept) {
+          self._pendingAccept = false;
+          self.accept();
+        }
       }, function (e) {
+        self._sinkOpenPromise = null;
+        self._pendingAccept = false;
         self._fail('sink open failed: ' + (e && e.message ? e.message : e));
       });
     } else {
@@ -758,6 +774,16 @@
   };
 
   Transfer.prototype.accept = function () {
+    if (this.state === STATE_IDLE && this._sinkOpenPromise) {
+      this._pendingAccept = true;
+      return {
+        type: TYPE_ACCEPT,
+        transfer_id: this.transfer_id,
+        supports: this._supportsAck ? ['ack', 'resume'] : [],
+        ts: Date.now(),
+        pending: true
+      };
+    }
     if (this.state !== STATE_RECEIVING) return null;
     this.state = STATE_TRANSFERRING;
     var frame = {
