@@ -647,6 +647,58 @@ def safe_download_path(base_dir: Path, name: str) -> Path:
     return target
 
 
+_NULL_BYTE = "\x00"
+
+
+def safe_rel_path(rel_path: str) -> str:
+    """Validate and normalize a receiver-side relative path.
+
+    Blocks:
+      - null bytes,
+      - absolute paths,
+      - any ".." component (path traversal out of the download root).
+
+    Returns a normalized path using forward slashes, safe to join under a
+    download base directory. Raises ValueError on any violation.
+    """
+    if rel_path is None:
+        raise ValueError("rel_path is required")
+    raw = str(rel_path)
+    if _NULL_BYTE in raw:
+        raise ValueError("null byte in rel_path")
+    # Normalize backslashes to forward slashes.
+    raw = raw.replace("\\", "/")
+    # Reject absolute paths.
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError("absolute rel_path not allowed")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise ValueError("path traversal in rel_path")
+    if not parts:
+        raise ValueError("empty rel_path")
+    # Reject components that are themselves dangerous on the receiver FS.
+    for part in parts:
+        if part in (".", ".."):
+            raise ValueError("path traversal in rel_path")
+        if _SAFE_NAME_RE.search(part):
+            raise ValueError(f"unsafe path component: {part!r}")
+    return "/".join(parts)
+
+
+def safe_download_path_rel(base_dir: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` safely under `base_dir`, creating no directories.
+
+    The returned path's parent is `base_dir/<relative parent dirs>`; callers
+    should mkdir the parent before writing. Blocks path traversal.
+    """
+    rel = safe_rel_path(rel_path)
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / rel).resolve()
+    if base_resolved not in target.parents and target != base_resolved:
+        raise ValueError("path traversal detected")
+    return target
+
+
 def _partial_meta_path(transfer_id: str) -> Path:
     safe_tid = _safe_transfer_id(transfer_id)
     PARTIAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -742,12 +794,16 @@ def finalize_verified_file(
     temp_path: Path,
     final_name: str,
     base_dir: Optional[Path] = None,
+    rel_path: Optional[str] = None,
 ) -> dict:
     """Verify SHA-256 of `temp_path`.
 
     - On mismatch: rename to `.invalid` (do not expose for download).
-    - On match: move atomically into `base_dir` (sanitized), clean `.partial`,
-      and trigger the optional HEVC transcode hook in the executor thread.
+    - On match: move atomically into `base_dir`. When `rel_path` is given
+      (M5 folder transfers), the folder structure is preserved under
+      `base_dir/<rel_path>` (parent directories are created); otherwise the
+      file is placed directly in `base_dir` using the sanitized `final_name`.
+      Clean `.partial` and trigger the optional HEVC transcode hook.
     """
     target_dir = base_dir or DOWNLOADS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -764,7 +820,11 @@ def finalize_verified_file(
         if transfer_id in _transfers:
             _transfers[transfer_id]["status"] = "invalid"
         return {"ok": False, "status": "invalid", "path": str(invalid_path), "sha256": actual}
-    dest = safe_download_path(target_dir, final_name)
+    if rel_path:
+        dest = safe_download_path_rel(target_dir, rel_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest = safe_download_path(target_dir, final_name)
     temp_path.replace(dest)
     cleanup_partial(transfer_id)
     if transfer_id in _transfers:
@@ -842,9 +902,26 @@ async def ws_hub(websocket: WebSocket) -> None:
                         continue
                     safe_name = sanitize_filename(msg.get("file_name") or "file.bin")
                     msg["file_name"] = safe_name
+                    # M5: guard the receiver-side relative path so a malicious
+                    # sender cannot force a traversal/absolute/null-byte write.
+                    rel_path = (msg.get("rel_path") or "").strip() or safe_name
+                    try:
+                        rel_path = safe_rel_path(rel_path)
+                    except ValueError:
+                        await conn.send(
+                            {
+                                "type": "error",
+                                "error": "invalid_rel_path",
+                                "transfer_id": tid,
+                                "rel_path": msg.get("rel_path"),
+                            }
+                        )
+                        continue
+                    msg["rel_path"] = rel_path
                     meta = {
                         "transfer_id": tid,
                         "file_name": safe_name,
+                        "rel_path": rel_path,
                         "file_size": raw_size,
                         "chunk_count": int(msg.get("chunk_count") or 0),
                         "sha256": msg.get("sha256"),

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>MeshDrop</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
-  <link rel="stylesheet" href="style.css?v=4" />
+  <link rel="stylesheet" href="style.css?v=5" />
 </head>
 <body>
   <main class="container">
@@ -39,16 +39,26 @@
     </section>
 
     <section class="card" id="transfer-card">
-      <h2>Dosya Transferi (M3)</h2>
+      <h2>Dosya Transferi (M5)</h2>
       <div class="transfer-section">
         <!-- Gönder bölümü: aktif transfer (gönderim/alma) sırasında gizlenir -->
         <div id="send-section">
-          <input type="file" id="file-input" style="display:none;" />
+          <input type="file" id="file-input" style="display:none;" multiple />
           <div id="send-file-info" class="muted" style="font-size:0.85rem;">Dosya seçilmedi</div>
           <div class="transfer-actions" id="send-actions">
             <label for="file-input" class="btn pair-file-btn" type="button">Dosya Seç</label>
             <select id="target-device"></select>
+            <button id="btn-send-files" class="btn" type="button">Gönder</button>
           </div>
+        </div>
+
+        <!-- M5 compact batch queue: per-file status + progress + individual cancel -->
+        <div id="batch-queue" class="batch-queue" style="display:none;">
+          <div class="batch-header">
+            <span class="batch-title">Aktarma Kuyruğu</span>
+            <button id="btn-cancel-all" class="btn danger small" type="button">Tümünü İptal Et</button>
+          </div>
+          <ul id="batch-queue-list" class="batch-queue-list"></ul>
         </div>
 
         <!-- Gelen dosya bölümü: tekil accept / reddet / iptal -->
@@ -83,6 +93,6 @@
   <!-- M3.0a: pure-JS SHA-256 + transfer state machine -->
   <script src="sha256.js"></script>
   <script src="transfer.js"></script>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

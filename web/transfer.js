@@ -164,16 +164,29 @@
   function IndexedDbSink() {
     Sink.call(this);
     this._db = null;
+    this._openPromise = null;
+    this._pendingWrites = [];
     this._name = 'MeshDropTransfer';
     this._store = 'chunks';
+    this._transferId = 'default';
   }
   IndexedDbSink.prototype = Object.create(Sink.prototype);
+  IndexedDbSink.prototype._ensureDb = function () {
+    if (this._db) return Promise.resolve(this._db);
+    if (this._openPromise) return this._openPromise;
+    return this.open({ transfer_id: this._transferId }).then(function () { return this._db; }.bind(this));
+  };
   IndexedDbSink.prototype._tx = function (mode) {
     return this._db.transaction([this._store], mode).objectStore(this._store);
   };
+  IndexedDbSink.prototype._key = function (index) {
+    return this._transferId + ':' + String(index);
+  };
   IndexedDbSink.prototype.open = function (meta) {
     var self = this;
-    return new Promise(function (resolve, reject) {
+    if (meta && meta.transfer_id) self._transferId = String(meta.transfer_id);
+    if (self._db) return Promise.resolve(meta);
+    self._openPromise = new Promise(function (resolve, reject) {
       if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB yok')); return; }
       var req = indexedDB.open(self._name, 1);
       req.onupgradeneeded = function () {
@@ -183,62 +196,115 @@
       req.onsuccess = function () { self._db = req.result; resolve(meta); };
       req.onerror = function () { reject(req.error); };
     });
+    return self._openPromise;
   };
   IndexedDbSink.prototype.write = function (index, bytes) {
     var self = this;
-    return new Promise(function (resolve, reject) {
-      var r = self._tx('readwrite').put({ id: String(index), index: index, data: bytes });
-      r.onsuccess = function () { resolve(); };
-      r.onerror = function () { reject(r.error); };
+    var p = self._ensureDb().then(function () {
+      return new Promise(function (resolve, reject) {
+        var tx = self._db.transaction([self._store], 'readwrite');
+        var store = tx.objectStore(self._store);
+        var r = store.put({
+          id: self._key(index),
+          transfer_id: self._transferId,
+          index: index,
+          data: bytes
+        });
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error || r.error || new Error('IndexedDB write error')); };
+        tx.onabort = function () { reject(tx.error || new Error('IndexedDB write aborted')); };
+        r.onerror = function () { reject(r.error); };
+      });
     });
+    self._pendingWrites.push(p);
+    var cleanup = function () {
+      var idx = self._pendingWrites.indexOf(p);
+      if (idx !== -1) self._pendingWrites.splice(idx, 1);
+    };
+    p.then(cleanup, cleanup);
+    return p;
   };
   IndexedDbSink.prototype.readAll = function () {
     var self = this;
-    return new Promise(function (resolve, reject) {
-      var r = self._tx('readonly').getAll();
-      r.onsuccess = function () {
-        var rows = r.result.sort(function (a, b) { return a.index - b.index; });
-        var total = 0;
-        for (var i = 0; i < rows.length; i++) total += rows[i].data.byteLength;
-        var data = new Uint8Array(total);
-        var off = 0;
-        for (var i = 0; i < rows.length; i++) { data.set(rows[i].data, off); off += rows[i].data.byteLength; }
-        resolve(data);
-      };
-      r.onerror = function () { reject(r.error); };
-    });
+    var pending = self._pendingWrites.slice();
+    return Promise.all(pending.map(function (wp) { return wp.then(function () {}, function () {}); }))
+      .then(function () { return self._ensureDb(); })
+      .then(function () {
+        return new Promise(function (resolve, reject) {
+          var r = self._tx('readonly').getAll();
+          r.onsuccess = function () {
+            var byIndex = Object.create(null);
+            var allRows = r.result || [];
+            for (var i = 0; i < allRows.length; i++) {
+              var row = allRows[i];
+              if (row && row.transfer_id === self._transferId) {
+                byIndex[row.index] = row;
+              }
+            }
+            var rows = Object.keys(byIndex)
+              .map(function (k) { return byIndex[k]; })
+              .sort(function (a, b) { return a.index - b.index; });
+            var total = 0;
+            for (var i = 0; i < rows.length; i++) total += rows[i].data.byteLength;
+            var data = new Uint8Array(total);
+            var off = 0;
+            for (var i = 0; i < rows.length; i++) { data.set(rows[i].data, off); off += rows[i].data.byteLength; }
+            resolve(data);
+          };
+          r.onerror = function () { reject(r.error); };
+        });
+      });
   };
   IndexedDbSink.prototype.clear = function () {
     var self = this;
-    return new Promise(function (resolve, reject) {
-      var r = self._tx('readwrite').clear();
-      r.onsuccess = function () { resolve(); };
-      r.onerror = function () { reject(r.error); };
-    });
+    var pending = self._pendingWrites.slice();
+    return Promise.all(pending.map(function (wp) { return wp.then(function () {}, function () {}); }))
+      .then(function () {
+        if (!self._db) return;
+        return new Promise(function (resolve, reject) {
+          var store = self._tx('readwrite');
+          var r = store.getAll();
+          r.onsuccess = function () {
+            var rows = r.result || [];
+            for (var i = 0; i < rows.length; i++) {
+              if (rows[i].transfer_id === self._transferId) store.delete(rows[i].id);
+            }
+            resolve();
+          };
+          r.onerror = function () { reject(r.error); };
+        });
+      });
   };
   IndexedDbSink.prototype.has = function (index) {
     var self = this;
-    return new Promise(function (resolve, reject) {
-      var r = self._tx('readonly').get(String(index));
-      r.onsuccess = function () { resolve(r.result !== undefined); };
-      r.onerror = function () { reject(r.error); };
+    return self._ensureDb().then(function () {
+      return new Promise(function (resolve, reject) {
+        var r = self._tx('readonly').get(self._key(index));
+        r.onsuccess = function () { resolve(r.result !== undefined); };
+        r.onerror = function () { reject(r.error); };
+      });
     });
   };
   IndexedDbSink.prototype.bitmap = function () {
     var self = this;
-    return new Promise(function (resolve, reject) {
-      var r = self._tx('readonly').getAll();
-      r.onsuccess = function () {
-        var rows = r.result;
-        var max = -1;
-        for (var i = 0; i < rows.length; i++) if (rows[i].index > max) max = rows[i].index;
-        var b = [];
-        for (var i = 0; i <= max; i++) b.push(false);
-        for (var i = 0; i < rows.length; i++) b[rows[i].index] = true;
-        resolve(b);
-      };
-      r.onerror = function () { reject(r.error); };
-    });
+    var pending = self._pendingWrites.slice();
+    return Promise.all(pending.map(function (wp) { return wp.then(function () {}, function () {}); }))
+      .then(function () { return self._ensureDb(); })
+      .then(function () {
+        return new Promise(function (resolve, reject) {
+          var r = self._tx('readonly').getAll();
+          r.onsuccess = function () {
+            var rows = (r.result || []).filter(function (row) { return row.transfer_id === self._transferId; });
+            var max = -1;
+            for (var i = 0; i < rows.length; i++) if (rows[i].index > max) max = rows[i].index;
+            var b = [];
+            for (var i = 0; i <= max; i++) b.push(false);
+            for (var i = 0; i < rows.length; i++) b[rows[i].index] = true;
+            resolve(b);
+          };
+          r.onerror = function () { reject(r.error); };
+        });
+      });
   };
 
   function PartialFileSink() {
@@ -360,6 +426,7 @@
 
     // Receiver-side reassembly via sink
     this._received = 0;
+    this._receivedSet = Object.create(null);
     this._hash = null;      // incremental Sha256 (sender whole-file or receiver)
     this._invalid = false;  // hash mismatch => invalid
 
@@ -452,6 +519,9 @@
 
     this.direction = 'send';
     this.file_name = (file && file.name) || 'unknown';
+    // M5: normalized receiver-side relative path (folder structure), e.g.
+    // "subdir/video.mp4". Falls back to the bare file name for single files.
+    this.rel_path = (file && file.rel_path) || this.file_name;
     this.mime_type = (file && (file.mimeType || file.type)) || 'application/octet-stream';
     this.ts = Date.now();
     this.transfer_id = uuid();
@@ -484,6 +554,7 @@
       type: TYPE_OFFER,
       transfer_id: this.transfer_id,
       file_name: this.file_name,
+      rel_path: this.rel_path,
       file_size: this.file_size,
       chunk_count: this.chunk_count,
       sha256: null, // computed for Uint8Array below; async for File/Blob
@@ -645,12 +716,15 @@
     this.direction = 'recv';
     this.transfer_id = msg.transfer_id;
     this.file_name = msg.file_name || 'unknown';
+    // M5: receiver-side relative path preserving folder structure.
+    this.rel_path = msg.rel_path || this.file_name;
     this.file_size = msg.file_size || 0;
     this.chunk_count = msg.chunk_count || 0;
     this.sha256 = msg.sha256 || null;
     this.mime_type = msg.mime_type || null;
     this.ts = msg.ts || 0;
     this._received = 0;
+    this._receivedSet = Object.create(null);
     this._hash = new IncrementalSha256();
     this._invalid = false;
     this._nextIndex = 0;
@@ -803,14 +877,20 @@
       return this._fail('chunk hash mismatch at index ' + index);
     }
 
-    // Duplicate chunk => permanent failure (M3 rule preserved)
+    // Duplicate chunk => permanent failure (M3 rule preserved for sync sinks;
+    // for async sinks, ignore already-received indices without corrupting hash/count).
     if (this._sink.has) {
       var hasResult = this._sink.has(index);
       if (hasResult && typeof hasResult.then === 'function') {
-        // async sink: assume not a duplicate for state, write anyway (idempotent)
+        if (this._receivedSet && this._receivedSet[index]) {
+          return { ok: true, index: index, duplicate: true };
+        }
       } else if (hasResult) {
         return this._fail('duplicate chunk at index ' + index);
       }
+    }
+    if (this._receivedSet && this._receivedSet[index]) {
+      return { ok: true, index: index, duplicate: true };
     }
 
     // Incremental whole-file hash
@@ -819,11 +899,16 @@
     // Persist via sink (sync for MemorySink; async sinks fire-and-forget for state)
     var writeResult = this._sink.write(index, bytes);
 
-    this._received = Math.max(this._received, index + 1);
+    if (!this._receivedSet) this._receivedSet = Object.create(null);
+    if (!this._receivedSet[index]) {
+      this._receivedSet[index] = true;
+      this._received += 1;
+    }
+    if (this._onProgress) this._onProgress(this._received, this.chunk_count);
 
     var syncResult = { ok: true, index: index };
 
-    // Auto-finalize when all chunks received (sync portion runs before any await)
+    // Auto-finalize only when ALL unique chunks (0..chunk_count-1) have been received
     if (this._received === this.chunk_count && this.state === STATE_TRANSFERRING) {
       this._finalize();
     }

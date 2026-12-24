@@ -231,9 +231,8 @@ h2 {
 }
 
 .footer {
-  position: fixed;
-  bottom: 12px;
-  left: 0; right: 0;
+  margin-top: 12px;
+  padding: 6px 0 12px;
   text-align: center;
   color: var(--muted);
   font-size: 0.75rem;
@@ -318,6 +317,97 @@ h2 {
   box-shadow: 0 0 10px var(--ok);
   transition: width 0.15s ease;
 }
+
+/* M5 compact batch queue (keeps .pair-file-btn look intact) */
+
+.batch-queue {
+  width: 100%;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.batch-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  gap: 8px;
+}
+
+.batch-title {
+  font-weight: 700;
+  font-size: 0.85rem;
+  color: var(--fg);
+}
+
+.batch-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+
+.batch-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.85rem;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.batch-progress-wrap {
+  width: 140px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.batch-progress-bar {
+  flex: 1;
+  height: 6px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.batch-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+  transition: width 0.2s ease;
+}
+
+.batch-pct {
+  font-size: 0.75rem;
+  color: var(--muted);
+  min-width: 28px;
+  text-align: right;
+}
+
+.batch-status {
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .pair-status.pending { background: var(--warn); }
 
 .pair-form {

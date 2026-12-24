@@ -766,6 +766,12 @@
     card.innerHTML = [
       '<h2>Gelen Dosya</h2>',
       '<div id="pair-transfer-info" class="muted"></div>',
+      '<div id="pair-transfer-progress-wrap" class="transfer-progress-wrap" style="display:none;">',
+      '  <div class="transfer-progress-bar">',
+      '    <div id="pair-transfer-progress-fill" class="transfer-progress-fill" style="width:0%;"></div>',
+      '  </div>',
+      '  <span id="pair-transfer-pct" class="transfer-pct">0%</span>',
+      '</div>',
       '<div id="pair-transfer-progress" class="muted" style="margin:6px 0;"></div>',
       '<div id="pair-transfer-result" class="muted" style="margin:6px 0;word-break:break-all;"></div>',
       '<div id="pair-transfer-actions" class="transfer-actions" style="display:flex;gap:8px;margin-top:8px;">',
@@ -859,7 +865,14 @@
       activeTransfer = new window.Transfer({
         onSend: (m) => sendTransferFrame(m, peerId),
         onProgress: (loaded, total) => {
+          const pct = total && isFinite(total) && total > 0 ? Math.round((loaded / total) * 100) : 0;
+          const wrap = document.getElementById("pair-transfer-progress-wrap");
+          const fill = document.getElementById("pair-transfer-progress-fill");
+          const pctEl = document.getElementById("pair-transfer-pct");
           const p = document.getElementById("pair-transfer-progress");
+          if (wrap) wrap.style.display = "flex";
+          if (fill) fill.style.width = `${pct}%`;
+          if (pctEl) pctEl.textContent = `${pct}%`;
           if (p) p.textContent = total ? `${Math.round((loaded / total) * 100)}% (${loaded}/${total})` : "";
         },
         sink: selectReceiveSink(),
@@ -894,6 +907,10 @@
           const actions = document.getElementById("pair-transfer-actions");
           if (info) info.textContent = `Tamamlandı: ${result.file_name} (${kb})`;
           if (prog) prog.textContent = "100% — İndirildi";
+          const fill = document.getElementById("pair-transfer-progress-fill");
+          const pctEl = document.getElementById("pair-transfer-pct");
+          if (fill) fill.style.width = "100%";
+          if (pctEl) pctEl.textContent = "100%";
           if (actions) actions.style.display = "none";
           if (res) {
             res.textContent = `SHA-256: ${shaText} `;
@@ -982,6 +999,12 @@
           acceptBtn.disabled = true;
           if (rejectBtn) rejectBtn.disabled = true;
           if (prog) prog.textContent = "Kabul gönderildi, bekleniyor…";
+          const wrap = document.getElementById("pair-transfer-progress-wrap");
+          const fill = document.getElementById("pair-transfer-progress-fill");
+          const pctEl = document.getElementById("pair-transfer-pct");
+          if (wrap) wrap.style.display = "flex";
+          if (fill) fill.style.width = "0%";
+          if (pctEl) pctEl.textContent = "0%";
           const sentFrame = activeTransfer.accept();
           console.log("[M3] /pair accept clicked:", sentFrame && sentFrame.transfer_id);
         } catch (e) {
@@ -1011,8 +1034,14 @@
     }
   }
 
+  function findPairBatchItemByTransferId(tid) {
+    if (!tid) return null;
+    return pairBatchQueue.find((i) => i.transfer_id === tid) || null;
+  }
+
   function handleIncomingChunk(msg) {
     if (!activeTransfer || activeTransfer.direction !== "recv") return;
+    if (msg.transfer_id && activeTransfer.transfer_id !== msg.transfer_id) return;
     const res = activeTransfer.onChunk(msg);
     if (res && res.ok && activeTransfer && activeTransfer._supportsAck) {
       sendTransferFrame(
@@ -1029,6 +1058,12 @@
   }
 
   function handleIncomingAbort(msg) {
+    const batchItem = findPairBatchItemByTransferId(msg.transfer_id);
+    if (batchItem) {
+      pairFailBatchItem(batchItem, msg.reason || "peer aborted");
+      showStatus("error", "Transfer iptal edildi: " + (msg.reason || "peer aborted"));
+      return;
+    }
     if (!activeTransfer) return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     const reason = msg.reason || "peer aborted";
@@ -1043,6 +1078,14 @@
   }
 
   function handleOutgoingFileAck(msg) {
+    const batchItem = findPairBatchItemByTransferId(msg.transfer_id);
+    if (batchItem && batchItem.transfer) {
+      if (typeof batchItem.transfer.onFileAck === "function") {
+        batchItem.transfer.onFileAck(msg);
+      }
+      pairBatchRender();
+      return;
+    }
     if (!activeTransfer || activeTransfer.direction !== "send") return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     if (typeof activeTransfer.onFileAck === "function") {
@@ -1081,6 +1124,13 @@
   }
 
   function handleOutgoingFileResumeInfo(msg) {
+    const batchItem = findPairBatchItemByTransferId(msg.transfer_id);
+    if (batchItem && batchItem.transfer) {
+      if (typeof batchItem.transfer.onFileResumeInfo === "function") {
+        batchItem.transfer.onFileResumeInfo(msg);
+      }
+      return;
+    }
     if (!activeTransfer || activeTransfer.direction !== "send") return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     if (typeof activeTransfer.onFileResumeInfo === "function") {
@@ -1104,8 +1154,265 @@
   let sendTargetDeviceId = null;
   let sendPumpActive = false;
 
-  if (pairFileInput) {
-    pairFileInput.addEventListener("change", updatePairFileInfo);
+  // M5: /pair batch transfer queue (concurrency=2); her dosya kendi transfer_id +
+  // normalize edilmiş rel_path'iyle offer'lanır.
+  const PAIR_BATCH_CONCURRENCY = 2;
+  let pairBatchQueue = [];
+  let pairBatchRunning = 0;
+  let pairBatchStopped = false;
+
+  function pairUuidv4() {
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  function pairNormalizeRelPath(file) {
+    const rp = (file && file.webkitRelativePath) || "";
+    const cleaned = rp.replace(/^\/+/, "").replace(/\/+$/, "");
+    return cleaned || file.name;
+  }
+
+  function pairSleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  function pairFailBatchItem(item, message) {
+    if (item.status === "completed" || item.status === "failed" || item.status === "cancelled") return;
+    item.status = "failed";
+    item.error = message || "gönderim hatası";
+    console.warn("[M5][pair] batch failed:", item.file ? item.file.name : item.rel_path, item.transfer_id, item.error);
+    pairBatchRunning = Math.max(0, pairBatchRunning - 1);
+    cleanupTransferSink(item.transfer);
+    item.transfer = null;
+    pairBatchRender();
+    pairBatchPump();
+  }
+
+  function pairFinishBatchItem(item, status) {
+    if (item.status === "completed" || item.status === "failed" || item.status === "cancelled") return;
+    item.status = status;
+    if (status === "completed") item.progress = 100;
+    pairBatchRunning = Math.max(0, pairBatchRunning - 1);
+    cleanupTransferSink(item.transfer);
+    item.transfer = null;
+    pairBatchRender();
+    pairBatchPump();
+  }
+
+  function pairResetSendProgress() {
+    if (pairSendProgWrap) pairSendProgWrap.style.display = "none";
+    if (pairSendProgFill) pairSendProgFill.style.width = "0%";
+    if (pairSendPct) pairSendPct.textContent = "0%";
+  }
+
+  async function pairPumpItem(transfer, item) {
+    while (item.status === "sending" && !item.cancelled) {
+      if (transfer.state === "completed" || transfer.state === "aborted" || transfer.state === "failed" || transfer.state === "invalid") {
+        break;
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        pairFailBatchItem(item, "WebSocket bağlantısı kesildi.");
+        pairResetSendProgress();
+        return;
+      }
+      const inFlight = transfer._nextIndex - transfer._ackedUpTo - 1;
+      if (transfer._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
+        await pairSleep(25);
+        continue;
+      }
+      if (transfer.state === "offering") {
+        await pairSleep(25);
+        continue;
+      }
+      const frame = await Promise.resolve(transfer.sendNextChunk());
+      if (frame === null) {
+        if (transfer.state === "completed") {
+          pairFinishBatchItem(item, "completed");
+          return;
+        }
+        if (transfer.state === "offering" || transfer.state === "transferring") {
+          await pairSleep(25);
+          continue;
+        }
+        break;
+      }
+      await pairSleep(0);
+    }
+    if (item.status === "sending") {
+      if (transfer.state === "completed") {
+        pairFinishBatchItem(item, "completed");
+      } else {
+        pairFailBatchItem(item, `transfer durumu: ${transfer.state}`);
+      }
+    }
+  }
+
+  async function pairStartBatchItem(item) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      pairFailBatchItem(item, "WebSocket bağlantısı açık değil.");
+      pairResetSendProgress();
+      return;
+    }
+    item.status = "sending";
+    pairBatchRender();
+    let transfer = null;
+    try {
+      transfer = new window.Transfer({
+        onSend: (m) => {
+          const out = (m && m.type === "offer") ? { ...m, supports: M4_SUPPORTS } : m;
+          return sendTransferFrame(out, item.peerId);
+        },
+        onProgress: (loaded, total) => {
+          item.progress = total ? Math.round((loaded / total) * 100) : 0;
+          pairBatchRender();
+        },
+        supportsAck: true,
+        window: M4_WINDOW,
+        bufferedAmountThreshold: M4_BUFFERED_THRESHOLD,
+        getBufferedAmount: () => (ws ? ws.bufferedAmount : 0),
+        onComplete: () => pairFinishBatchItem(item, "completed"),
+        onError: (err) => pairFailBatchItem(item, err && err.message ? err.message : String(err)),
+      });
+      item.transfer = transfer;
+      transfer._peerId = item.peerId;
+      const offer = await Promise.resolve(
+        transfer.sendOffer({
+          data: item.file,
+          name: item.file.name,
+          mimeType: item.file.type || "application/octet-stream",
+          rel_path: item.rel_path,
+        })
+      );
+      item.transfer_id = offer && offer.transfer_id ? offer.transfer_id : null;
+      await pairPumpItem(transfer, item);
+      if (item.status === "sending") {
+        if (transfer.state === "completed") {
+          pairFinishBatchItem(item, "completed");
+        } else {
+          pairFailBatchItem(item, `transfer durumu: ${transfer.state}`);
+        }
+      }
+    } catch (e) {
+      pairFailBatchItem(item, e && e.message ? e.message : String(e));
+    }
+  }
+
+  function pairBatchPump() {
+    if (pairBatchStopped) return;
+    while (pairBatchRunning < PAIR_BATCH_CONCURRENCY) {
+      const item = pairBatchQueue.find((i) => i.status === "queued" && !i.cancelled);
+      if (!item) break;
+      pairBatchRunning += 1;
+      pairStartBatchItem(item);
+    }
+    pairBatchRender();
+  }
+
+  function pairBatchRender() {
+    const info = document.getElementById("pair-send-info");
+    const activeItems = pairBatchQueue.filter((i) => i.status === "queued" || i.status === "sending");
+    const sendingItems = pairBatchQueue.filter((i) => i.status === "sending");
+    const failedItems = pairBatchQueue.filter((i) => i.status === "failed");
+    const completed = pairBatchQueue.filter((i) => i.status === "completed").length;
+    if (info) {
+      if (pairBatchQueue.length === 0) {
+        info.textContent = "";
+      } else {
+        const perFile = sendingItems.map((i) => `${i.file ? i.file.name : i.rel_path}: ${i.progress || 0}%`).join(" · ");
+        const errSummary = failedItems.length > 0
+          ? ` · ${failedItems.length} hata (${failedItems.map((i) => `${i.file ? i.file.name : i.rel_path}: ${i.error || "?"}`).join("; ")})`
+          : "";
+        const summary = `Kuyruk: ${activeItems.length} aktif, ${completed} tamamlandı${errSummary}`;
+        info.textContent = perFile ? `${summary} — ${perFile}` : summary;
+      }
+    }
+    // Aktif gönderim(ler)in ilerleme çubuğunu ve yüzde metnini görünür tut.
+    if (pairSendProgWrap) {
+      pairSendProgWrap.style.display = sendingItems.length > 0 ? "flex" : "none";
+    }
+    if (sendingItems.length > 0 && pairSendProgFill && pairSendPct) {
+      const avg = Math.round(
+        sendingItems.reduce((sum, i) => sum + (i.progress || 0), 0) / sendingItems.length
+      );
+      pairSendProgFill.style.width = `${avg}%`;
+      pairSendPct.textContent = `${avg}%`;
+    }
+  }
+
+  function pairCancelBatchItem(id) {
+    const idx = pairBatchQueue.findIndex((i) => i.id === id);
+    if (idx === -1) return;
+    const item = pairBatchQueue[idx];
+    item.cancelled = true;
+    if (item.transfer) {
+      try { item.transfer.abort("user_cancelled"); } catch {}
+      cleanupTransferSink(item.transfer);
+      item.transfer = null;
+    }
+    if (item.status === "queued" || item.status === "sending") {
+      item.status = "cancelled";
+      pairBatchRunning = Math.max(0, pairBatchRunning - 1);
+    }
+    if (item.transfer_id && ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({
+          type: "abort",
+          transfer_id: item.transfer_id,
+          reason: "user_cancelled",
+          ts: Date.now(),
+          to_device_id: item.peerId,
+        }));
+      } catch {}
+    }
+    pairBatchRender();
+    pairBatchPump();
+  }
+
+  function pairCancelAllBatch() {
+    pairBatchStopped = true;
+    for (const item of pairBatchQueue) {
+      if (item.status === "queued" || item.status === "sending") pairCancelBatchItem(item.id);
+    }
+    setTimeout(() => { pairBatchStopped = false; pairBatchPump(); }, 300);
+  }
+
+  function pairSendFilesFromPair(fileList, targetId) {
+    if (!targetId) {
+      setSendInfo("Önce bir hedef cihaz seç.");
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setSendInfo("WebSocket bağlantısı açık değil.");
+      showStatus("error", "WebSocket bağlantısı açık değil.");
+      return;
+    }
+    const files = Array.from(fileList || []);
+    if (files.length === 0) {
+      setSendInfo("Önce bir dosya veya klasör seç.");
+      return;
+    }
+    for (const file of files) {
+      pairBatchQueue.push({
+        id: pairUuidv4(),
+        file: file,
+        rel_path: pairNormalizeRelPath(file),
+        status: "queued",
+        transfer_id: null,
+        progress: 0,
+        error: null,
+        transfer: null,
+        peerId: targetId,
+        cancelled: false,
+      });
+    }
+    // Önceki tamamlanmış/başarısız/iptal kuyruk özetini temizle, yeni seçimle başla.
+    pairBatchQueue = pairBatchQueue.filter((i) => i.status === "queued" || i.status === "sending");
+    pairBatchPump();
+    pairBatchRender();
+    // Dosya bilgisini input değeri sıfırlanmadan önce göster.
+    updatePairFileInfo();
+    try { pairFileInput.value = ""; } catch {}
   }
 
   function clearSendOfferTimer() {
@@ -1122,21 +1429,24 @@
   function setSendProgress(loaded, total) {
     if (!pairSendProgWrap) return;
     pairSendProgWrap.style.display = "flex";
-    const pct = total ? Math.round((loaded / total) * 100) : 0;
+    const pct = total && isFinite(total) && total > 0 ? Math.round((loaded / total) * 100) : 0;
     if (pairSendProgFill) pairSendProgFill.style.width = `${pct}%`;
     if (pairSendPct) pairSendPct.textContent = `${pct}%`;
   }
 
   function updatePairFileInfo() {
     if (!pairFileInput || !document.getElementById("pair-file-info")) return;
-    const file = pairFileInput.files && pairFileInput.files[0];
-    const info = document.getElementById("pair-file-info");
-    if (!file) {
-      info.textContent = "Dosya seçilmedi";
-      return;
-    }
-    const kb = (file.size / 1024).toFixed(1);
-    info.textContent = file.name + " (" + kb + " KB)";
+    const files = pairFileInput.files && pairFileInput.files.length ? Array.from(pairFileInput.files) : [];
+    requestAnimationFrame(() => {
+      const info = document.getElementById("pair-file-info");
+      if (files.length === 0) {
+        info.textContent = "Dosya seçilmedi";
+        return;
+      }
+      const total = files.reduce((sum, f) => sum + f.size, 0);
+      const kb = (total / 1024).toFixed(1);
+      info.textContent = files.length + " dosya seçildi" + (files.length > 1 ? " (" + kb + " KB toplam)" : " (" + kb + " KB)");
+    });
   }
 
   function resetSendUi(message) {
@@ -1155,6 +1465,15 @@
   }
 
   function handleOutgoingAccept(msg) {
+    const batchItem = findPairBatchItemByTransferId(msg.transfer_id);
+    if (batchItem && batchItem.transfer) {
+      const useM4 = peerSupportsM4(msg);
+      batchItem.transfer._supportsAck = useM4;
+      if (!useM4) batchItem.transfer._window = Infinity;
+      batchItem.transfer.state = (window.Transfer && window.Transfer.STATE_TRANSFERRING) || "transferring";
+      pairBatchRender();
+      return;
+    }
     if (!activeTransfer || activeTransfer.direction !== "send") return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     clearSendOfferTimer();
@@ -1171,6 +1490,14 @@
   }
 
   function handleOutgoingReject(msg) {
+    const batchItem = findPairBatchItemByTransferId(msg.transfer_id);
+    if (batchItem) {
+      const name = batchItem.file ? batchItem.file.name : batchItem.rel_path;
+      const reason = msg.reason || "alıcı reddetti";
+      pairFailBatchItem(batchItem, reason);
+      showStatus("pending", `Dosya reddedildi: ${name}`);
+      return;
+    }
     if (!activeTransfer || activeTransfer.direction !== "send") return;
     if (activeTransfer.transfer_id !== msg.transfer_id) return;
     const name = activeTransfer.file_name;
@@ -1312,13 +1639,14 @@
 
   if (pairSendBtn) {
     pairSendBtn.addEventListener("click", () => {
-      const file = pairFileInput && pairFileInput.files && pairFileInput.files[0];
-      if (!file) {
-        setSendInfo("Önce bir dosya seç.");
+      const targetId = pairSendTarget ? pairSendTarget.value : "";
+      if (!targetId) {
+        setSendInfo("Önce bir hedef cihaz seç.");
+        showStatus("error", "Önce bir hedef cihaz seç.");
+        pairResetSendProgress();
         return;
       }
-      const targetId = pairSendTarget ? pairSendTarget.value : "";
-      sendFileFromPair(file, targetId);
+      pairSendFilesFromPair(pairFileInput && pairFileInput.files, targetId);
     });
   }
 
@@ -1550,6 +1878,10 @@
       showStatus("error", "Sunucuya ulaşılamadı: " + (e.message || e));
     }
   });
+
+  if (pairFileInput) {
+    pairFileInput.addEventListener("change", updatePairFileInfo);
+  }
 
   main().catch((err) => {
     console.error("[M2] main error:", err);
