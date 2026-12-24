@@ -14,6 +14,7 @@
   let ws = null;
   let reconnectAttempts = 0;
   let reconnectTimer = null;
+  let lastResumeAt = 0;
   let countdownTimer = null;
   let expiresAt = 0;
   let offerTimer = null;
@@ -249,7 +250,8 @@
         name: "PC Panel",
       }));
       loadDevices();
-      // Bağlantı geri geldiğinde aktif aktarımları kaldığı parçasından devam ettir.
+      // Bağlantı geri geldiğinde beklemedeki çerçeveleri ve aktif aktarımları
+      // kaldığı parçasından devam ettir.
       resumeStalledTransfers();
     };
 
@@ -264,6 +266,18 @@
           online: typeof d.online === "boolean" ? d.online : onlineSet.has(d.id),
         }));
         renderDevices(devices);
+        // Hedef cihaz yeniden çevrimiçi olduysa bekleyen aktarımları devam ettir.
+        const hasPending = (activeTransfer && (activeTransfer.state === "offering" || activeTransfer.state === "transferring")) ||
+          batchQueue.some((i) => i.status === "sending" || i.status === "queued") ||
+          Array.from(incomingTransfers.values()).some((e) => e && e.accepted && e.transfer && e.transfer.state === "transferring");
+        if (hasPending) {
+          const targetOnline = (activeTransfer && activeTransfer._peerId && onlineSet.has(activeTransfer._peerId)) ||
+            batchQueue.some((i) => (i.status === "sending" || i.status === "queued") && onlineSet.has(i.peerId)) ||
+            Array.from(incomingTransfers.values()).some((e) => e && e.accepted && onlineSet.has(e.peerId));
+          if (targetOnline) {
+            resumeStalledTransfers();
+          }
+        }
       } else if (msg.type === "pair_ok") {
         // A phone paired; refresh list and countdown state.
         loadDevices();
@@ -299,7 +313,14 @@
         handleTransferFileResumeInfo(msg);
       } else if (msg.type === "error") {
         if (msg.error === "target_offline") {
-          onTransferError(new Error("Hedef cihaz çevrimdışı (target_offline)."));
+          const hasActive = (activeTransfer && (activeTransfer.state === "offering" || activeTransfer.state === "transferring")) ||
+            batchQueue.some((i) => i.status === "sending");
+          if (hasActive) {
+            console.warn("[M3] target_offline: aktarım beklemede tutuldu", msg.transfer_id || "");
+            setTransferInfo("Hedef cihaz geçici olarak çevrimdışı, bağlanması bekleniyor…");
+          } else {
+            onTransferError(new Error("Hedef cihaz çevrimdışı (target_offline)."));
+          }
         } else {
           console.error("[M3] server error:", msg.error);
         }
@@ -780,15 +801,16 @@
   }
 
   async function pumpItem(transfer, item) {
-    const offerStartedAt = Date.now();
+    let offerStartedAt = Date.now();
     while (item.status === "sending" && !item.cancelled) {
       if (transfer.state === "completed" || transfer.state === "aborted" || transfer.state === "failed" || transfer.state === "invalid") {
         break;
       }
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         // Bağlantı kopmuşsa gönderimi hemen başarısız İLME, yeniden bağlanılmasını bekle.
-        // item.status === "sending" kalır ve pomba ws açık olduğunda kaldığı yerden devam eder.
+        // Offline sürede 45 sn offer zaman aşımı sayacını ilerletme.
         await sleep(250);
+        offerStartedAt += 250;
         continue;
       }
       if (transfer.state === "offering") {
@@ -893,17 +915,24 @@
     renderBatchQueue();
   }
 
-  function sendTransferFrame(frame, targetDeviceId) {
+  async function sendTransferFrame(frame, targetDeviceId) {
     const f = { ...frame };
     if (targetDeviceId) f.to_device_id = targetDeviceId;
     f.from_device_id = pcIdentity();
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      const err = new Error("WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + ").");
-      onTransferError(err);
-      return false;
+      const errMsg = "WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + "). çerçeve beklemeye alındı: " + (f && f.type);
+      console.warn("[M3] /app sendTransferFrame queued:", errMsg);
+      // Transfer'i sıfırlama / onTransferError çaşma. Çerçeveyi beklemeye al,
+      // ws açık olduğunda appFlushSendWaitQueue ile gönder.
+      return appEnqueueSendWait(f, targetDeviceId);
     }
-    ws.send(JSON.stringify(f));
-    return true;
+    try {
+      ws.send(JSON.stringify(f));
+      return true;
+    } catch (e) {
+      console.error("[M3] /app sendTransferFrame send error:", e);
+      return appEnqueueSendWait(f, targetDeviceId);
+    }
   }
 
 // Bir transfer'ın offer çerçevesini yeniden gönder (WS kopması sonrası senkronizasyon için).
@@ -930,6 +959,15 @@ function sendOfferFrame(transfer, targetDeviceId) {
 // burada yalnızca sunucu/istemci tarafını yeniden senkronize etmek için offer/accept'i tekrar yollar.
 function resumeStalledTransfers() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (now - lastResumeAt < 800) {
+    appFlushSendWaitQueue();
+    return;
+  }
+  lastResumeAt = now;
+
+  // ws kapalı iken birikmiş (düşürülmeyen) çerçeveleri önce sırayla gönder.
+  appFlushSendWaitQueue();
 
   // 1) Tekli/aktif gönderim transferi (direction === "send")
   if (activeTransfer && activeTransfer.direction === "send") {
@@ -1064,6 +1102,43 @@ function resumeStalledTransfers() {
   const M4_BUFFERED_THRESHOLD = 4 * 1024 * 1024;
   let sendPumpActive = false;
 
+// Gönderim çerçevelerinin ws kapalı iken düşmemesi için bekleme kuyruğu (/app).
+// sendTransferFrame (readyState !== OPEN) çerçeveyi buraya yazar; ws.onopen'de
+// appFlushSendWaitQueue ile sırayla tekrar gönderilir. _nextIndex/_ackedUpTo
+// transfer nesnesi içinde korunur, chunk kaybolmaz.
+let appSendWaitQueue = [];  // {frame, targetDeviceId, resolve}
+
+function appEnqueueSendWait(frame, targetDeviceId) {
+  return new Promise((resolve) => {
+    appSendWaitQueue.push({ frame, targetDeviceId, resolve });
+  });
+}
+
+function appFlushSendWaitQueue() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  let entry;
+  while ((entry = appSendWaitQueue.shift()) !== undefined) {
+    if (entry.frame && entry.frame.type === "offer") {
+      // Offer çerçevesi zaten resumeStalledTransfers tarafından yeniden gönderilir;
+      // kuyrukta kalıp çift götelemeyeceği için buradan atılır.
+      entry.resolve(false);
+      continue;
+    }
+    const f = { ...entry.frame };
+    if (entry.targetDeviceId) f.to_device_id = entry.targetDeviceId;
+    f.from_device_id = pcIdentity();
+    try {
+      ws.send(JSON.stringify(f));
+      console.log("[app] wait-queue flushed:", f.type, f.transfer_id || "");
+      entry.resolve(true);
+    } catch (e) {
+      appSendWaitQueue.unshift(entry);
+      entry.resolve(false);
+      break;
+    }
+  }
+}
+
   function peerSupportsM4(msg) {
     return Array.isArray(msg && msg.supports) &&
       msg.supports.includes("ack") &&
@@ -1169,10 +1244,6 @@ function resumeStalledTransfers() {
 
   function acceptIncomingEntry(entry) {
     if (!entry || entry.accepted || entry.userRejected || !entry.transfer) return false;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      onIncomingEntryError(entry, new Error("WebSocket bağlantısı açık değil."));
-      return false;
-    }
     try {
       const acceptFrame = entry.transfer.accept();
       if (!acceptFrame) {
@@ -1186,7 +1257,11 @@ function resumeStalledTransfers() {
       entry.cancelBtn.style.display = "inline-block";
       const sizeLabel = entry.file_size < 1024 ? entry.file_size + " B" : Math.round(entry.file_size / 1024) + " KB";
       entry.titleEl.textContent = `${entry.file_name} (${sizeLabel})`;
-      entry.statusEl.textContent = acceptFrame.pending ? "Hazırlanıyor…" : "Alınıyor…";
+      entry.statusEl.textContent = acceptFrame.pending
+        ? "Hazırlanıyor…"
+        : (!ws || ws.readyState !== WebSocket.OPEN)
+          ? "Kabul bağlantı açılınca gönderilecek…"
+          : "Alınıyor…";
       updateIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
       clearEntryStallTimer(entry);
       entry._stallTimer = setTimeout(() => {
@@ -1255,17 +1330,32 @@ function resumeStalledTransfers() {
 
   function handleIncomingOffer(msg) {
     const transferId = msg.transfer_id;
-    if (!transferId) return;
+    console.log("[M3][pc] offer received:", {
+      transfer_id: transferId || "",
+      from_device_id: msg.from_device_id || "",
+      to_device_id: msg.to_device_id || "",
+      pc_device_id: pcIdentity(),
+      file_name: msg.file_name || "",
+    });
+    if (!transferId) {
+      console.warn("[M3][pc] offer skipped: missing transfer_id", msg);
+      return;
+    }
     // Duplicate offer for an already-tracked transfer_id must not reset its UI or state.
     if (incomingTransfers.has(transferId)) {
-      // WS kopması sonrası gönderici tekrar offer gönderebilir (resume senkronizasyonu).
-      // Mevcut aktarımı bozmadan, alıcı hâlâ RECEIVING durumundaysa accept'i tekrar gönder.
+      console.log("[M3][pc] offer skipped: duplicate transfer_id", transferId);
+      // Yalnızca daha önce kullanıcı tarafından kabul edilmiş aktarımın accept'ini
+      // tekrarla. RECEIVING durumunda otomatik kabul etmek kullanıcı onayını atlar.
       const entry = incomingTransfers.get(transferId);
       const t = entry && entry.transfer;
-      if (t && t.state === Transfer.STATE_RECEIVING && ws && ws.readyState === WebSocket.OPEN) {
+      if (entry && entry.accepted && t && t.state === Transfer.STATE_TRANSFERRING) {
         try {
-          const acceptFrame = t.accept();
-          if (acceptFrame) sendTransferFrame(acceptFrame, entry.peerId);
+          sendTransferFrame({
+            type: "accept",
+            transfer_id: t.transfer_id,
+            supports: t._supportsAck ? ["ack", "resume"] : [],
+            ts: Date.now(),
+          }, entry.peerId || msg.from_device_id);
         } catch {}
       }
       return;
@@ -1822,6 +1912,19 @@ function resumeStalledTransfers() {
   if (fileInput) {
     fileInput.addEventListener("change", updateSendFileInfo);
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    } else if (ws.readyState === WebSocket.OPEN) {
+      resumeStalledTransfers();
+    }
+  });
 
   refreshPairing();
   loadDevices();

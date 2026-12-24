@@ -282,6 +282,20 @@
     recvNonceCounter: 0,
   };
   let echoStarted = false;
+  let reconnectAttempts = 0;
+  let reconnectTimer = null;
+  let lastPairResumeAt = 0;
+
+  function schedulePairReconnect() {
+    if (reconnectTimer) return;
+    const base = Math.min(1000 * Math.pow(2, reconnectAttempts), 15000);
+    const delay = base + Math.floor(Math.random() * 500);
+    reconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWs();
+    }, delay);
+  }
 
   function resetNoiseState() {
     echoStarted = false;
@@ -297,6 +311,9 @@
   }
 
   function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/ws`;
     console.log("[M2] connectWs WS URL:", wsUrl);
@@ -306,11 +323,17 @@
       ws = new WebSocket(wsUrl);
     } catch (e) {
       showStatus("error", "WebSocket açılamadı: " + e.message);
+      if (pairedDeviceId) schedulePairReconnect();
       return;
     }
 
     ws.onopen = () => {
       echoStarted = false;
+      reconnectAttempts = 0;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       console.log("[SEQ] onopen");
       console.log("[M2] ws open, sending hello", pairedDeviceId || deviceId());
       ws.send(JSON.stringify({
@@ -321,7 +344,8 @@
       console.log("[SEQ] hello-sent");
       showStatus("pending", "Sunucuya bağlanıldı, eşleşme onayı bekleniyor…");
       loadDevices();
-      // Bağlantı geri geldiğinde beklemedeki batch öğelerini tekrar dene.
+      // Bağlantı geri geldiğinde beklemedeki batch öğelerini ve ws kapalı
+      // iken birikmiş çerçeveleri tekrar dene.
       pairResumeAfterReconnect();
     };
 
@@ -352,6 +376,18 @@
           return { ...d, id, online: isOnline };
         });
         renderDevices(devices);
+        const hasPending = (activeTransfer && activeTransfer.direction === "send" &&
+          (activeTransfer.state === "offering" || activeTransfer.state === "transferring")) ||
+          pairBatchQueue.some((i) => i.status === "sending" || i.status === "queued") ||
+          Array.from(pairIncomingTransfers.values()).some((e) => e && e.accepted && e.transfer && e.transfer.state === "transferring");
+        if (hasPending) {
+          const targetOnline = (activeTransfer && sendTargetDeviceId && onlineSet.has(sendTargetDeviceId)) ||
+            pairBatchQueue.some((i) => (i.status === "sending" || i.status === "queued") && onlineSet.has(i.peerId)) ||
+            Array.from(pairIncomingTransfers.values()).some((e) => e && e.accepted && onlineSet.has(e.peerId));
+          if (targetOnline) {
+            pairResumeAfterReconnect();
+          }
+        }
       } else if (msg.type === "welcome") {
         // Hello tamam — handshake'i başlat (pair_ok beklemeye gerek yok).
         startNoiseHandshake();
@@ -389,10 +425,15 @@
         handleOutgoingFileResumeInfo(msg);
       } else if (msg.type === "error") {
         if (msg.error === "target_offline") {
-          if (activeTransfer && activeTransfer.direction === "send") {
-            resetSendUi("Hedef cihaz çevrimdışı.");
+          const hasActive = (activeTransfer && activeTransfer.direction === "send" &&
+            (activeTransfer.state === "offering" || activeTransfer.state === "transferring")) ||
+            pairBatchQueue.some((i) => i.status === "sending");
+          if (hasActive) {
+            console.warn("[M3] /pair target_offline: aktarım beklemede tutuldu", msg.transfer_id || "");
+            showStatus("pending", "Hedef cihaz geçici olarak çevrimdışı, bağlanması bekleniyor…");
+          } else {
+            showStatus("error", "Hedef cihaz çevrimdışı.");
           }
-          showStatus("error", "Hedef cihaz çevrimdışı.");
         } else {
           showStatus("error", "Sunucu hatası: " + (msg.error || "?"));
         }
@@ -411,12 +452,19 @@
       // Bağlantı kopması sonucu aktif gönderim transferini TAMAMEN İPTAL ETME.
       // resetSendUi activeTransfer'ı sıfırlar ve ilerleme çubuğunu temizler; bunu
       // bağlantı kopmasında yapmama, yeniden bağlanıldığında kaldığı yerden devam edilsin.
+      for (const entry of pairIncomingTransfers.values()) {
+        clearPairEntryStallTimer(entry);
+      }
       if (noiseState.phase === PHASE_INIT || !pairedDeviceId) {
         showStatus("error", `Bağlantı kapandı (${ev.code}), eşleşme tamamlanamadı.`);
       } else if (activeTransfer && activeTransfer.direction === "send") {
         showStatus("pending", "Bağlantı koptu, aktarım beklemede: " + (activeTransfer.file_name || "dosya"));
+      } else {
+        showStatus("pending", `Bağlantı koptu (${ev.code}), yeniden bağlanılıyor…`);
       }
-      // Eşleşme/handshake aşamasındaki durum mesajı zaten üstte verilmiştir.
+      if (pairedDeviceId) {
+        schedulePairReconnect();
+      }
     };
   }
 
@@ -798,19 +846,33 @@
     if (incomingCard) incomingCard.style.display = "none";
   }
 
-  function sendTransferFrame(frame, targetDeviceId) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      const errMsg = "WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + ").";
-      console.error("[M3] /pair sendTransferFrame blocked:", errMsg, frame && frame.type);
-      showStatus("error", errMsg);
-      return false;
-    }
+  async function sendTransferFrame(frame, targetDeviceId) {
     const f = { ...frame };
     if (targetDeviceId) f.to_device_id = targetDeviceId;
     f.from_device_id = pairedDeviceId || deviceId();
-    ws.send(JSON.stringify(f));
-    console.log("[M3] /pair sent:", f.type, f.transfer_id || "");
-    return true;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const errMsg = "WebSocket bağlantısı açık değil (readyState=" + (ws ? ws.readyState : "null") + "). çerçeve beklemeye alındı: " + (f && f.type);
+      console.warn("[M3] /pair sendTransferFrame queued:", errMsg, f && f.type === "offer" ? { transfer_id: f.transfer_id, from: f.from_device_id, to: f.to_device_id } : "");
+      // Hata fırlatma / transfer sıfırlama yapma. Çerçeveyi beklemeye al, ws açık olduğunda gönder.
+      return pairEnqueueSendWait(f, targetDeviceId);
+    }
+    try {
+      ws.send(JSON.stringify(f));
+      if (f.type === "offer") {
+        console.log("[M3] /pair sent offer:", {
+          transfer_id: f.transfer_id || "",
+          from_device_id: f.from_device_id || "",
+          to_device_id: f.to_device_id || "",
+          file_name: f.file_name || "",
+        });
+      } else {
+        console.log("[M3] /pair sent:", f.type, f.transfer_id || "");
+      }
+      return true;
+    } catch (e) {
+      console.error("[M3] /pair sendTransferFrame send error:", e);
+      return pairEnqueueSendWait(f, targetDeviceId);
+    }
   }
 
   const M4_SUPPORTS = ["ack", "resume"];
@@ -926,10 +988,6 @@
 
   function acceptPairIncomingEntry(entry) {
     if (!entry || entry.accepted || entry.userRejected || !entry.transfer) return false;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      showStatus("error", "WebSocket bağlantısı açık değil.");
-      return false;
-    }
     try {
       const sentFrame = entry.transfer.accept();
       if (!sentFrame) {
@@ -941,7 +999,11 @@
       entry.acceptBtn.style.display = "none";
       entry.rejectBtn.disabled = true;
       entry.rejectBtn.style.display = "none";
-      entry.statusEl.textContent = sentFrame.pending ? "Hazırlanıyor…" : "Kabul gönderildi, bekleniyor…";
+      entry.statusEl.textContent = sentFrame.pending
+        ? "Hazırlanıyor…"
+        : (!ws || ws.readyState !== WebSocket.OPEN)
+          ? "Kabul bağlantı açılınca gönderilecek…"
+          : "Kabul gönderildi, bekleniyor…";
       updatePairIncomingEntryProgress(entry, 0, entry.transfer.chunk_count || 1);
       clearPairEntryStallTimer(entry);
       entry._stallTimer = setTimeout(() => {
@@ -985,7 +1047,21 @@
       return;
     }
     const transferId = msg.transfer_id;
-    if (!transferId || pairIncomingTransfers.has(transferId)) return;
+    if (!transferId) return;
+    if (pairIncomingTransfers.has(transferId)) {
+      const entry = pairIncomingTransfers.get(transferId);
+      const t = entry && entry.transfer;
+      // Yeniden gönderilen accept yalnızca önceki kullanıcı onayı varsa yolla.
+      if (entry && entry.accepted && t && t.state === window.Transfer.STATE_TRANSFERRING) {
+        sendTransferFrame({
+          type: "accept",
+          transfer_id: t.transfer_id,
+          supports: t._supportsAck ? ["ack", "resume"] : [],
+          ts: Date.now(),
+        }, entry.peerId || msg.from_device_id);
+      }
+      return;
+    }
 
     initPairIncomingBulkControls();
     const list = document.getElementById("pair-incoming-list");
@@ -1336,6 +1412,44 @@
   let pairBatchRunning = 0;
   let pairBatchStopped = false;
 
+// Gönderim çerçevelerinin ws kapalı iken düşmemesi için bekleme kuyruğu.
+// sendTransferFrame (readyState !== OPEN) çerçeveyi buraya yazar; ws.onopen'de
+// pairFlushSendWaitQueue ile sırayla tekrar gönderilir. _nextIndex/_ackedUpTo
+// transfer nesnesi içinde korunur, chunk kaybolmaz.
+let pairSendWaitQueue = [];  // {frame, targetDeviceId, resolve}
+
+function pairEnqueueSendWait(frame, targetDeviceId) {
+  return new Promise((resolve) => {
+    pairSendWaitQueue.push({ frame, targetDeviceId, resolve });
+  });
+}
+
+function pairFlushSendWaitQueue() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  let entry;
+  while ((entry = pairSendWaitQueue.shift()) !== undefined) {
+    if (entry.frame && entry.frame.type === "offer") {
+      // Offer çerçevesi zaten pairResumeAfterReconnect tarafından yeniden gönderilir;
+      // kuyrukta kalıp çift götelemeyeceği için buradan atılır.
+      entry.resolve(false);
+      continue;
+    }
+    const f = { ...entry.frame };
+    if (entry.targetDeviceId) f.to_device_id = entry.targetDeviceId;
+    f.from_device_id = pairedDeviceId || deviceId();
+    try {
+      ws.send(JSON.stringify(f));
+      console.log("[pair] wait-queue flushed:", f.type, f.transfer_id || "");
+      entry.resolve(true);
+    } catch (e) {
+      // Hala gönderilemezse baştaki sıraya geri al ve durdur.
+      pairSendWaitQueue.unshift(entry);
+      entry.resolve(false);
+      break;
+    }
+  }
+}
+
   function pairUuidv4() {
     const b = crypto.getRandomValues(new Uint8Array(16));
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -1382,15 +1496,16 @@
   }
 
   async function pairPumpItem(transfer, item) {
-    const offerStartedAt = Date.now();
+    let offerStartedAt = Date.now();
     while (item.status === "sending" && !item.cancelled) {
       if (transfer.state === "completed" || transfer.state === "aborted" || transfer.state === "failed" || transfer.state === "invalid") {
         break;
       }
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         // Bağlantı kopmuşsa öğeyi başarısız ilme; yeniden bağlanılmasını bekle.
-        // item.status === "sending" korunur, pomba ws açık olduğunda kaldığı yerden devam eder.
+        // Offline sürede 45 sn offer zaman aşımı sayacını ilerletme.
         await pairSleep(250);
+        offerStartedAt += 250;
         continue;
       }
       if (transfer.state === "offering") {
@@ -1430,10 +1545,12 @@
   }
 
   async function pairStartBatchItem(item) {
+    console.log("[pair] pairStartBatchItem: start", item.file && item.file.name, "peerId=", item.peerId, "running=", pairBatchRunning, "wsReadyState=", ws ? ws.readyState : "null");
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       // Bağlantı yoksa öğeyi başarısız ilme; yeniden bağlanılmasını bekle.
       // pairBatchRunning'ı geri al ve öğeyi "queued" olarak bırak; ws açıldığında
       // pairResumeAfterReconnect → pairBatchPump tekrar dener.
+      console.warn("[pair] pairStartBatchItem: ws not open -> deferring item", item.id, "readyState=", ws ? ws.readyState : "null");
       pairBatchRunning = Math.max(0, pairBatchRunning - 1);
       pairBatchRender();
       return;
@@ -1445,6 +1562,7 @@
       transfer = new window.Transfer({
         onSend: (m) => {
           const out = (m && m.type === "offer") ? { ...m, supports: M4_SUPPORTS } : m;
+          console.log("[pair] pairStartBatchItem onSend: type=", out.type, "tid=", out.transfer_id, "to=", item.peerId);
           return sendTransferFrame(out, item.peerId);
         },
         onProgress: (loaded, total) => {
@@ -1460,6 +1578,7 @@
       });
       item.transfer = transfer;
       transfer._peerId = item.peerId;
+      console.log("[pair] pairStartBatchItem: before sendOffer, state=", transfer.state, "file=", item.file && item.file.name, "size=", item.file && item.file.size);
       const offer = await Promise.resolve(
         transfer.sendOffer({
           data: item.file,
@@ -1468,6 +1587,7 @@
           rel_path: item.rel_path,
         })
       );
+      console.log("[pair] pairStartBatchItem: after sendOffer, offer=", offer && offer.transfer_id, "state=", transfer.state);
       item.transfer_id = offer && offer.transfer_id ? offer.transfer_id : null;
       await pairPumpItem(transfer, item);
       if (item.status === "sending") {
@@ -1478,15 +1598,24 @@
         }
       }
     } catch (e) {
+      console.error("[pair] pairStartBatchItem: error for", item.file && item.file.name, ":", e);
       pairFailBatchItem(item, e && e.message ? e.message : String(e));
     }
   }
 
   function pairBatchPump() {
-    if (pairBatchStopped) return;
+    console.log("[pair] pairBatchPump: entry running=", pairBatchRunning, "limit=", PAIR_BATCH_CONCURRENCY, "stopped=", pairBatchStopped, "queueLen=", pairBatchQueue.length);
+    if (pairBatchStopped) {
+      console.warn("[pair] pairBatchPump: stopped -> early return");
+      return;
+    }
     while (pairBatchRunning < PAIR_BATCH_CONCURRENCY) {
       const item = pairBatchQueue.find((i) => i.status === "queued" && !i.cancelled);
-      if (!item) break;
+      if (!item) {
+        console.log("[pair] pairBatchPump: no queued item -> break");
+        break;
+      }
+      console.log("[pair] pairBatchPump: starting item", item.id, item.file && item.file.name, "peerId=", item.peerId);
       pairBatchRunning += 1;
       pairStartBatchItem(item);
     }
@@ -1529,7 +1658,47 @@
   // kaldığı yerden devam edebilir (Transfer durumu ve _nextIndex/_ackedUpTo korunur).
   function pairResumeAfterReconnect() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    if (now - lastPairResumeAt < 800) {
+      pairFlushSendWaitQueue();
+      return;
+    }
+    lastPairResumeAt = now;
+
+    // Beklemedeki (ws kapalı iken birikmiş) çerçeveleri önce sırayla gönder.
+    pairFlushSendWaitQueue();
+
     let anySending = false;
+    // 1) Tekli/aktif gönderim transferi (direction === "send")
+    if (activeTransfer && activeTransfer.direction === "send") {
+      const t = activeTransfer;
+      if (t.state === "offering" || t.state === "transferring") {
+        anySending = true;
+        try {
+          const offer = {
+            type: "offer",
+            transfer_id: t.transfer_id,
+            file_name: t.file_name,
+            rel_path: t.rel_path || t.file_name,
+            file_size: t.file_size,
+            chunk_count: t.chunk_count || 0,
+            sha256: t.sha256 || null,
+            mime_type: t.mime_type || "application/octet-stream",
+            ts: t.ts || Date.now(),
+            supports: M4_SUPPORTS,
+          };
+          const f = { ...offer, to_device_id: sendTargetDeviceId, from_device_id: pairedDeviceId || deviceId() };
+          ws.send(JSON.stringify(f));
+        } catch (e) {
+          console.warn("[pair] resume single offer failed:", e);
+        }
+        if (t.state === "transferring" && !sendPumpActive) {
+          pumpSendChunks();
+        }
+      }
+    }
+
+    // 2) Batch gönderim öğeleri
     for (const item of pairBatchQueue) {
       if (item.status === "sending" && item.transfer && item.peerId) {
         anySending = true;
@@ -1556,7 +1725,29 @@
         }
       }
     }
-    // Pump'ı tetikle: ws açık olduğunda pairPumpItem döngüleri kaldığı yerden devam eder.
+
+    // 3) Gelen aktarımlar: eksik parça varsa file_resume iste ve stall timer'ı yenile.
+    for (const entry of pairIncomingTransfers.values()) {
+      const t = entry && entry.transfer;
+      if (!t || t.direction !== "recv") continue;
+      if (entry.accepted && t.state === "transferring" && t._received < t.chunk_count) {
+        try {
+          sendTransferFrame({ type: "file_resume", transfer_id: t.transfer_id, ts: Date.now() }, entry.peerId);
+        } catch {}
+        clearPairEntryStallTimer(entry);
+        entry._stallTimer = setTimeout(() => {
+          if (entry.transfer && entry.transfer._received === 0 && !entry.userRejected &&
+              (entry.transfer.state === "transferring" || entry.transfer.state === "receiving" || entry.transfer.state === "idle")) {
+            cleanupTransferSink(entry.transfer);
+            entry.statusEl.textContent = "Hata: zaman aşımı — karşı taraftan veri gelmedi.";
+            entry.actionsEl.style.display = "none";
+            if (entry.progWrapEl) entry.progWrapEl.style.display = "none";
+            removePairIncomingEntryLater(entry.transfer_id, 5000);
+          }
+        }, 30000);
+      }
+    }
+
     pairBatchPump();
     if (anySending && pairSendProgWrap) pairSendProgWrap.style.display = "flex";
   }
@@ -1599,11 +1790,14 @@
   }
 
   function pairSendFilesFromPair(fileList, targetId) {
+    console.log("[pair] pairSendFilesFromPair start: files=", fileList && fileList.length, "targetId=", targetId, "wsReadyState=", ws ? ws.readyState : "null");
     if (!targetId) {
+      console.warn("[pair] pairSendFilesFromPair: no targetId -> early return");
       setSendInfo("Önce bir hedef cihaz seç.");
       return;
     }
     if (!ws || ws.readyState !== WebSocket.OPEN) {
+      console.warn("[pair] pairSendFilesFromPair: ws not open -> early return, readyState=", ws ? ws.readyState : "null");
       setSendInfo("WebSocket bağlantısı açık değil.");
       showStatus("error", "WebSocket bağlantısı açık değil.");
       return;
@@ -1626,10 +1820,13 @@
         peerId: targetId,
         cancelled: false,
       });
+      console.log("[pair] pairSendFilesFromPair: queued:", file.name, "peerId=", targetId, "queueLen=", pairBatchQueue.length);
     }
     // Önceki tamamlanmış/başarısız/iptal kuyruk özetini temizle, yeni seçimle başla.
     pairBatchQueue = pairBatchQueue.filter((i) => i.status === "queued" || i.status === "sending");
+    console.log("[pair] pairSendFilesFromPair: after filter queueLen=", pairBatchQueue.length, "calling pairBatchPump");
     pairBatchPump();
+    console.log("[pair] pairSendFilesFromPair: after pairBatchPump running=", pairBatchRunning);
     pairBatchRender();
     // Dosya bilgisini input değeri sıfırlanmadan önce göster.
     updatePairFileInfo();
@@ -1737,9 +1934,9 @@
           break;
         }
         if (!ws || ws.readyState !== WebSocket.OPEN) {
-          resetSendUi("WebSocket bağlantısı kesildi, gönderim durduruldu.");
-          showStatus("error", "WebSocket bağlantısı kesildi.");
-          return;
+          // Geçici bağlantı kopmasında tekli gönderimi öldürme, yeniden bağlanmayı bekle.
+          await pairSleep(250);
+          continue;
         }
         const inFlight = t._nextIndex - t._ackedUpTo - 1;
         if (t._supportsAck && (inFlight >= M4_WINDOW || ws.bufferedAmount >= M4_BUFFERED_THRESHOLD)) {
@@ -2103,6 +2300,20 @@
   if (pairFileInput) {
     pairFileInput.addEventListener("change", updatePairFileInfo);
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (!pairedDeviceId) return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connectWs();
+    } else if (ws.readyState === WebSocket.OPEN) {
+      pairResumeAfterReconnect();
+    }
+  });
 
   main().catch((err) => {
     console.error("[M2] main error:", err);

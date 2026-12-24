@@ -751,13 +751,28 @@ def cleanup_partial(transfer_id: str) -> int:
     return removed
 
 
-def cleanup_stale_partials_for_device(device_id: str) -> int:
-    """Clean up non-completed partial transfer files tied to a disconnected device."""
+def cleanup_stale_partials_for_device(
+    device_id: str,
+    max_age_seconds: Optional[float] = None,
+) -> int:
+    """Clean up non-completed partial transfer files tied to a disconnected device.
+
+    When `max_age_seconds` is provided, partials modified more recently than the
+    grace window are preserved so reconnect/resume (`file_resume`) can continue.
+    """
     removed = 0
+    now = time.time()
     for tid, meta in list(_transfers.items()):
         if meta.get("status") in ("completed", "invalid"):
             continue
         if meta.get("from_device_id") == device_id or meta.get("to_device_id") == device_id:
+            if max_age_seconds is not None:
+                p = _partial_meta_path(tid)
+                try:
+                    if p.exists() and (now - p.stat().st_mtime) < max_age_seconds:
+                        continue
+                except OSError:
+                    pass
             meta["status"] = "aborted"
             removed += cleanup_partial(tid)
     return removed
@@ -975,6 +990,18 @@ async def ws_hub(websocket: WebSocket) -> None:
                     cleanup_partial(tid)
 
                 sent = await hub.relay_frame(target, msg)
+                if mtype == "offer":
+                    if sent == 0:
+                        online_ids = [d.get("id") for d in hub.online_devices()]
+                        print(
+                            f"[relay][offer] HEDEF BULUNAMADI/OFFLINE: tid={tid} "
+                            f"from={conn.device_id} to={target} online={online_ids}"
+                        )
+                    else:
+                        print(
+                            f"[relay][offer] iletildi: tid={tid} "
+                            f"from={conn.device_id} to={target} sent={sent}"
+                        )
                 if sent == 0:
                     await conn.send(
                         {
@@ -1000,7 +1027,10 @@ async def ws_hub(websocket: WebSocket) -> None:
     finally:
         hub.remove(websocket)
         if conn.device_id:
-            cleanup_stale_partials_for_device(conn.device_id)
+            # Wi-Fi koptması gibi geçici bir bağlantı kaybında transferi erken
+            # "aborted" işaretleme ve .partial dosyasını silme; istemci yeniden
+            # bağlandığında kaldığı yerden (file_resume / bitmap) devam edebilir.
+            # cleanup_stale_partials_for_device(conn.device_id) burada çağrılmaz.
             # Phone went offline: broadcast presence (device stays in registry)
             await hub.broadcast(_presence_payload())
             print(f"[ws] offline: {conn.name} ({conn.device_id})")

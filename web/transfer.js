@@ -53,6 +53,9 @@
   }
 
   var CHUNK_SIZE = 65536; // 64 KB
+  // Hash the source with larger reads than the network frames. Small sequential
+  // Blob reads add substantial per-read overhead on mobile browsers.
+  var HASH_READ_SIZE = 1024 * 1024; // 1 MB
 
   var TYPE_OFFER = 'offer';
   var TYPE_ACCEPT = 'accept';
@@ -305,27 +308,59 @@
       .then(function () { return self._ensureDb(); })
       .then(function () {
         return new Promise(function (resolve, reject) {
-          var r = self._tx('readonly').getAll();
-          r.onsuccess = function () {
-            var byIndex = Object.create(null);
-            var allRows = r.result || [];
-            for (var i = 0; i < allRows.length; i++) {
-              var row = allRows[i];
-              if (row && row.transfer_id === self._transferId) {
-                byIndex[row.index] = row;
-              }
-            }
+          var store = self._tx('readonly');
+          var prefix = self._transferId + ':';
+          var range = (typeof IDBKeyRange !== 'undefined') ? IDBKeyRange.bound(prefix, prefix + '\uffff') : null;
+          var byIndex = Object.create(null);
+          var total = 0;
+
+          function finalizeRows() {
             var rows = Object.keys(byIndex)
               .map(function (k) { return byIndex[k]; })
               .sort(function (a, b) { return a.index - b.index; });
-            var total = 0;
-            for (var i = 0; i < rows.length; i++) total += rows[i].data.byteLength;
+            byIndex = null;
             var data = new Uint8Array(total);
             var off = 0;
-            for (var i = 0; i < rows.length; i++) { data.set(rows[i].data, off); off += rows[i].data.byteLength; }
+            for (var i = 0; i < rows.length; i++) {
+              data.set(rows[i].data, off);
+              off += rows[i].data.byteLength;
+              rows[i] = null; // serbest bırak, GC'ye izin ver
+            }
+            rows = null;
             resolve(data);
-          };
-          r.onerror = function () { reject(r.error); };
+          }
+
+          if (typeof store.openCursor === 'function') {
+            var req = range ? store.openCursor(range) : store.openCursor();
+            req.onsuccess = function () {
+              var cursor = req.result;
+              if (cursor) {
+                var row = cursor.value;
+                if (row && row.transfer_id === self._transferId && !byIndex[row.index]) {
+                  byIndex[row.index] = row;
+                  total += row.data.byteLength;
+                }
+                cursor.continue();
+              } else {
+                finalizeRows();
+              }
+            };
+            req.onerror = function () { reject(req.error); };
+          } else {
+            var r = store.getAll();
+            r.onsuccess = function () {
+              var allRows = r.result || [];
+              for (var i = 0; i < allRows.length; i++) {
+                var row = allRows[i];
+                if (row && row.transfer_id === self._transferId && !byIndex[row.index]) {
+                  byIndex[row.index] = row;
+                  total += row.data.byteLength;
+                }
+              }
+              finalizeRows();
+            };
+            r.onerror = function () { reject(r.error); };
+          }
         });
       });
   };
@@ -337,15 +372,33 @@
         if (!self._db) return;
         return new Promise(function (resolve, reject) {
           var store = self._tx('readwrite');
-          var r = store.getAll();
-          r.onsuccess = function () {
-            var rows = r.result || [];
-            for (var i = 0; i < rows.length; i++) {
-              if (rows[i].transfer_id === self._transferId) store.delete(rows[i].id);
-            }
-            resolve();
-          };
-          r.onerror = function () { reject(r.error); };
+          var prefix = self._transferId + ':';
+          var range = (typeof IDBKeyRange !== 'undefined') ? IDBKeyRange.bound(prefix, prefix + '\uffff') : null;
+          if (typeof store.openCursor === 'function') {
+            var req = range ? store.openCursor(range) : store.openCursor();
+            req.onsuccess = function () {
+              var cursor = req.result;
+              if (cursor) {
+                if (cursor.value && cursor.value.transfer_id === self._transferId) {
+                  cursor.delete();
+                }
+                cursor.continue();
+              } else {
+                resolve();
+              }
+            };
+            req.onerror = function () { reject(req.error); };
+          } else {
+            var r = store.getAll();
+            r.onsuccess = function () {
+              var rows = r.result || [];
+              for (var i = 0; i < rows.length; i++) {
+                if (rows[i].transfer_id === self._transferId) store.delete(rows[i].id);
+              }
+              resolve();
+            };
+            r.onerror = function () { reject(r.error); };
+          }
         });
       });
   };
@@ -559,18 +612,26 @@
   };
 
   Transfer.prototype._readChunkAsync = function (index) {
-    var self = this;
     var start = index * CHUNK_SIZE;
     var end = Math.min(start + CHUNK_SIZE, this.file_size);
     if (end <= start) return Promise.resolve(null);
+    return this._readRangeAsync(start, end);
+  };
+
+  Transfer.prototype._readRangeAsync = function (start, end) {
     var blob = this._source.slice(start, end);
     return new Promise(function (resolve, reject) {
       if (blob.arrayBuffer) {
         blob.arrayBuffer().then(function (ab) {
           resolve(new Uint8Array(ab));
         }, reject);
+      } else if (typeof FileReader !== 'undefined') {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(new Uint8Array(reader.result)); };
+        reader.onerror = function () { reject(reader.error || new Error('file read failed')); };
+        reader.readAsArrayBuffer(blob);
       } else {
-        resolve(null);
+        reject(new Error('Blob array buffer reading is unavailable'));
       }
     });
   };
@@ -656,33 +717,50 @@
 
     if (this._streaming) {
       // Compute whole-file SHA-256 by streaming File.slice chunks (O(1) RAM).
+      // Slice/read/hash errors are NOT swallowed: _fail sets state FAILED and fires
+      // _onError (UI reset via pairFailBatchItem), abort sends an abort frame, and
+      // the Promise rejects so the caller's catch can also run pairFailBatchItem
+      // (guarded against double calls).
       return new Promise(function (resolve, reject) {
         var hash = new IncrementalSha256();
         var size = self.file_size;
         var i = 0;
         function next() {
-          var start = i * CHUNK_SIZE;
-          var end = Math.min(start + CHUNK_SIZE, size);
+          var start = i * HASH_READ_SIZE;
+          var end = Math.min(start + HASH_READ_SIZE, size);
           if (start >= end) {
             self.sha256 = hash.digestHex();
             offer.sha256 = self.sha256;
             self._hash = hash;
             self._sendOfferFrame(offer);
+            console.log("[M3] /pair sendOffer: hash-pass end, tid=", offer.transfer_id, "sha256=", self.sha256, "chunks=", self.chunk_count);
             _mark('offer_sha256', _offerStart);
             resolve(offer);
             return;
           }
-          self._readChunkAsync(i).then(function (chunk) {
-            if (!chunk) { reject(new Error('chunk read failed')); return; }
+          self._readRangeAsync(start, end).then(function (chunk) {
+            if (!chunk) {
+              var err = new Error('chunk read failed at index ' + i);
+              self._fail(err.message);
+              self.abort(err.message);
+              reject(err);
+              return;
+            }
             hash.update(chunk);
             i++;
             next();
-          }, reject);
+          }, function (e) {
+            var err = new Error('chunk read error at index ' + i + ': ' + (e && e.message ? e.message : e));
+            self._fail(err.message);
+            self.abort(err.message);
+            reject(err);
+          });
         }
         next();
       });
     }
     this._sendOfferFrame(offer);
+    console.log("[M3] /pair sendOffer: sent offer (sync), tid=", offer.transfer_id);
     _mark('offer_sync', _offerStart);
     return offer;
   };
@@ -745,18 +823,37 @@
       this._sendStart = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : 0;
     }
 
+    var self = this;
     function build(chunkBytes) {
       if (!chunkBytes) return null;
       var frame = this._chunkFrame(index, chunkBytes);
       this._inFlight[index] = frame;
-      this._onSend(frame);
+      var sendResult = this._onSend(frame);
       if (this._onProgress) this._onProgress(index + 1, this.chunk_count);
+      // _onSend (sendTransferFrame) can now return a Promise (async, queues when
+      // ws is closed). Keep synchronous return for sync _onSend callers/tests.
+      if (sendResult && typeof sendResult.then === 'function') {
+        return sendResult.then(function (ok) {
+          if (ok === false) {
+            self._nextIndex = index;
+            delete self._inFlight[index];
+          }
+          return frame;
+        }, function () {
+          self._nextIndex = index;
+          delete self._inFlight[index];
+          return frame;
+        });
+      }
+      if (sendResult === false) {
+        self._nextIndex = index;
+        delete self._inFlight[index];
+      }
       return frame;
     }
 
     if (this._streaming) {
       // File/Blob: async slice read. Returns a promise; caller must await.
-      var self = this;
       return this._readChunkAsync(index).then(function (chunk) {
         return build.call(self, chunk);
       });
