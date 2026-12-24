@@ -1,65 +1,68 @@
 # MeshDrop
 
-LAN üzerinden cihazlar arası mesh dosya paylaşımı. **M0 iskelet aşamasında.**
+### Yerel ağda telefon ve bilgisayar arasında dosya paylaşımı
 
-## Quickstart (M0)
+MeshDrop, aynı yerel ağdaki cihazlar arasında tarayıcı üzerinden dosya aktarmak için geliştirilmiş hafif bir paylaşım uygulamasıdır. Bilgisayarda çalışan FastAPI sunucusu, PC paneli ile telefon arayüzünü WebSocket üzerinden buluşturur.
 
-### 1. Sunucuyu başlat
+## Ekran görüntüleri
+
+<p align="center">
+  <img src="docs/screenshots/meshdrop-transfer-progress.png" width="350" alt="MeshDrop'ta gelen video aktarımının ilerlemesi" />
+  <img src="docs/screenshots/meshdrop-connected.png" width="350" alt="MeshDrop PC panelinin bağlı durumu ve cihaz seçimi" />
+</p>
+
+Görüntülerdeki eşleşme QR kodu, kod, cihaz adı, dosya adı ve yerel IP paylaşım öncesinde gizlenmiştir.
+
+## Özellikler
+
+- QR kodu veya süreli altı haneli kodla cihaz eşleştirme.
+- Eşleşme akışında Noise XX el sıkışması, karşılaştırılabilir güvenlik kodu (SAS) ve TOFU anahtar sabitleme.
+- Gelen aktarım için açık **Kabul Et / Reddet** adımı.
+- Dosya ve klasörleri toplu gönderme; klasör yapısını koruyan göreli yollar.
+- Parçalı aktarım, SHA-256 bütünlük kontrolü, ACK penceresi ve bağlantı geri geldiğinde devam etme.
+- PC ve mobil tarayıcı için ayrı arayüzler; bağlantı kopmalarında otomatik yeniden bağlanma.
+
+## Hızlı başlangıç
+
+### Windows
+
+Proje klasöründe sunucuyu başlat:
 
 ```bat
 .\start.bat
 ```
 
-İlk çalıştırmada `venv/` oluşturulur, bağımlılıklar kurulur, ardından sunucu `0.0.0.0:8765`'te kalkar. Konsolda LAN IP ve telefon URL'si yazdırılır.
+İlk çalıştırmada betik sanal ortamı ve `requirements.txt` içindeki paketleri hazırlar, ardından sunucuyu `8765` portunda başlatır.
 
-Manuel alternatif:
+### Cihazları bağlama
 
-```bat
-python -m venv venv
-venv\Scripts\pip install -r requirements.txt
-venv\Scripts\python -m uvicorn server.main:app --host 0.0.0.0 --port 8765
-```
+1. Bilgisayarda `http://127.0.0.1:8765` adresini aç.
+2. Telefonu aynı yerel ağa bağla ve sunucu konsolunda gösterilen PC adresini telefon tarayıcısında aç: `http://<PC-LAN-IP>:8765`.
+3. PC panelindeki QR kodunu okut veya süreli eşleşme kodunu gir.
+4. Hedef cihazı seçip dosya ya da klasör gönder. Alıcı ekranda gelen aktarımı kabul edebilir veya reddedebilir.
 
-### 2. PC'de sağlık kontrolü
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8765/health
-```
-
-Beklenen: `{"status":"ok","milestone":"M0","lan_ip":"...","port":8765}`
-
-### 3. Telefonda aç
-
-Telefonun tarayıcısında sunucu konsolunda yazan adresi aç:
-
-```
-http://<pc_ip>:8765
-```
-
-> **Not:** Mobil tarayıcı adresi bazen `https://` olarak açmayı dener; o durumda
-> elle `http://` ile yaz (M1'de TLS yok, düz HTTP kullanılır).
-
-Rozet **CONNECTED** olmalı. Bağlantı koparsa istemci otomatik yeniden bağlanır (backoff'lu).
-
-### 4. Firewall (gerekirse)
-
-Telefon erişemiyorsa PowerShell'i **yönetici olarak** aç:
+Windows Güvenlik Duvarı bağlantıyı engelliyorsa, ağ profilini kontrol ederek isteğe bağlı kural betiğini çalıştırabilirsin:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\firewall.ps1
 ```
 
-Script ağ profilini yazdırır; Public ise uyarır ve onayınla ilerler (profil değiştirme ya da sadece kural ekleme).
+## Proje yapısı
 
-## Yapı
+| Yol | İçerik |
+|---|---|
+| `server/` | FastAPI uygulaması, WebSocket hub'ı, eşleştirme ve aktarım yardımcıları |
+| `web/` | PC paneli, telefon arayüzü ve tarayıcıdaki aktarım kodu |
+| `protocol/` | Protokol test vektörleri |
+| `tests/` | Protokol, aktarım ve sunucu testleri |
+| `docs/` | Teknik özellikler, plan ve tehdit modeli |
 
+## Testler
+
+```powershell
+.\venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --ignore=tests\ws_reset_test.py
 ```
-server/main.py    FastAPI app: /health, /ws, statik mount
-web/              vanilla HTML/CSS/JS mobil istemci
-scripts/          firewall.ps1
-docs/PLAN.md      milestone planı
-```
 
-## Plan
+## Güvenlik notu
 
-Ayrıntı için [docs/PLAN.md](docs/PLAN.md). M1+: mDNS keşif, Noise_XX şifreleme, dosya transferi, WebRTC, mesh routing.
+Eşleşme QR kodu ve kodu erişim bilgisi gibi değerlendir; etkin kodları veya QR görüntülerini herkese açık yerde paylaşma. Eşleştirme ekranındaki güvenlik kodunu iki cihazda karşılaştır. Ayrıntılar için [tehdit modeline](docs/THREAT_MODEL.md) ve [protokol açıklamasına](docs/SPEC.md) bak.
