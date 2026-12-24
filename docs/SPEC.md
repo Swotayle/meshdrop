@@ -125,20 +125,58 @@ CREATE TABLE pairings (
   - `meshdrop_device_name` (telefon, kalıcı isim)
 - **Name:** İlk redeem'de girilir, localStorage'da saklanır, sonraki denemelerde otomatik doldurulur.
 
-## Dosya yapısı
+## M4 — Akışlı aktarım, ACK/geri-basınç, devam et (resume), transcode
+
+### M4.1 Akışlı okuma + artımlı SHA-256
+
+- Gönderen `file.arrayBuffer()` ile tüm dosyayı RAM'e almaz; `File.slice(64 KB)` döngüsü (veya `file.stream()`) kullanır.
+- Gönderen tüm dosyanın SHA-256'sını artımlı (`Sha256.update` / `digest`) hesaplar.
+- Alıcı gelen parçaları RAM'de biriktirmez: mobil IndexedDB (chunk store + received bitmap), PC `downloads/.partial/<transfer_id>` akışlı yazma.
+- Alıcı gelen parçalarla artımlı SHA-256 doğrular; `complete`'te SHA-256 eşleşmezse dosya `.invalid` işaretlenir ve indirilmez.
+- IndexedDB/disk hata (`QuotaExceededError` dahil) olduğu zaman ilerleme + butonlar sıfırlanır, `abort` gönderilir, görünür hata gösterilir (sessiz yutma yok).
+
+### M4.2 ACK / geri-basınç / resume / retry
+
+Yeni frame'ler (mevcut `offer`/`chunk`/`complete`/`abort` bozulmaz):
+
+| Tip | Alanlar | Açıklama |
+|-----|---------|----------|
+| `file_ack` | `transfer_id`, `index` | Alıcı, `index` aténdeki parçaları aldığını bildirir. |
+| `file_resume` | `transfer_id`, `received:[range]` | Kopma sonrası yeniden bağlanan alıcı, aldığı parçaların bitmapsını gönderir. |
+| `file_resume_info` | `transfer_id`, `next_index`\|`missing` | Gönderen, devam edilecek ilk eksik parça veya eksik indeksleri bildirir. |
+
+- Geriye dönük uyum: `hello`/`offer'da capability bayrağı `supports:["ack","resume"]`. Karşı taraf desteklemiyorsa M3 davranışına düşülür.
+- Pencere: in-flight <= 8 **ve** `ws.bufferedAmount < 1 MB`; aşınca gönderim durur, ack ile ilerler.
+- Resume: `transfer_id` + received bitmap kalıcı. Kopmada yeniden bağlanınca alıcı `file_resume` gönderir, eksikler devam eder.
+  - Resume **yeni Noise oturumu** üzerinde yapılır; eski anahtar/nonce asla kullanılmaz, oturum içi sayaç monotonic kalır.
+- Retry: geçici hatalarda sınırlı deneme + backoff; kalıcı hatada `abort` + temizlik.
+- `.partial` ve IndexedDB kayıtları iptal/reddet/zaman aşımında temizlenir.
+- Dosya adı sanitize + path traversal guard + boyut cap korunur.
+
+### M4.3 Opsiyonel HEVC -> H.264 kanca (varsayılan KAPALI)
+
+- Ayrı modül: `server/transcode.py`. Aktarım çekirdeğine dokunmaz; SHA-256 doğrulaması başarılı olduktan sonra post-process olarak çağrılır.
+- Guard: `MESHDROP_TRANSCODE_HEVC=1` **ve** `shutil.which("ffmpeg")` **ve** `shutil.which("ffprobe")`; yoksa sessizce atlanır.
+- `ffprobe` ile yalnızca `.mp4` + HEVC akışı tespit edilirse dönüştürülür; orijinal asla ezilmez, ayrı çıktı (`<stem>.h264.mp4`) üretilir. `subprocess` timeout + executor/thread ile event loop bloklanmaz.
+- Transcode hatası transferi başarısız yapmaz; kısa yapısal log.
+
+### Dosya yapısı (M4 eklentisi)
 
 ```
 server/
-  main.py      # FastAPI app, routes, WS hub
+  main.py      # FastAPI app, routes, WS hub (+ M4 frame handler'ları)
   db.py        # sqlite3 registry
   pairing.py   # token/code üretimi, rate limit
-  hub.py       # in-memory Connection registry, broadcast
+  hub.py       # in-memory Connection registry, broadcast (+ bufferedAmount)
+  transcode.py # Opsiyonel HEVC -> H.264 post-process kanca (M4.3)
 web/
   index.html   # PC panel
-  app.js       # QR + countdown + device list
+  app.js       # QR + countdown + device list (+ akışlı transfer, ack/resume)
   pair.html    # /pair sayfası
-  pair.js      # token/code redeem
+  pair.js      # token/code redeem (+ akışlı transfer, ack/resume)
   style.css    # ortak stiller
+  transfer.js  # Akışlı gönderici/alıcı, IndexedDB/.partial, ACK penceresi, resume
+  sha256.js    # Artımlı SHA-256
   vendor/qrcode.js  # qrcode-generator v1.4.4 (MIT)
 docs/
   SPEC.md      # bu dosya
@@ -146,4 +184,6 @@ docs/
   PLAN.md
 tests/
   verify_m1.py # DoD doğrulama script'i
+  test_m3_*    # M3 transfer/files/sha256 testleri
+  test_m4_*    # M4 ack/resume/temp/transcode testleri
 ```

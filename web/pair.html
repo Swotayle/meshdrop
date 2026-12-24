@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>MeshDrop — Eşleşme</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=4" />
 </head>
 <body>
   <main class="container">
@@ -40,11 +40,13 @@
     <section class="card" id="pair-send-card">
       <h2>Dosya Gönder</h2>
       <div class="transfer-section">
-        <input type="file" id="pair-file-input" />
+        <input type="file" id="pair-file-input" style="display:none;" />
+        <div id="pair-file-info" class="muted" style="font-size:0.85rem;">Dosya seçilmedi</div>
         <select id="pair-send-target">
           <option value="">Hedef cihaz seç…</option>
         </select>
         <div class="transfer-actions">
+          <label for="pair-file-input" class="btn pair-file-btn" type="button">Dosya Seç</label>
           <button id="pair-btn-send" class="btn" type="button">Gönder</button>
           <button id="pair-btn-cancel" class="btn danger" type="button" style="display:none;">İptal</button>
         </div>
@@ -67,6 +69,6 @@
   <!-- M3: pure-JS SHA-256 + transfer state machine for incoming offers on /pair -->
   <script src="sha256.js"></script>
   <script src="transfer.js"></script>
-  <script src="pair.js"></script>
+  <script src="pair.js?v=2"></script>
 </body>
 </html>

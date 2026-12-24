@@ -8,3 +8,5 @@ keys/
 *.db-wal
 *.db-shm
 *.db-journal
+downloads/.partial/
+*.h264.mp4

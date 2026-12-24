@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>MeshDrop</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=4" />
 </head>
 <body>
   <main class="container">
@@ -41,30 +41,33 @@
     <section class="card" id="transfer-card">
       <h2>Dosya Transferi (M3)</h2>
       <div class="transfer-section">
-        <h3>Gönder</h3>
-        <input type="file" id="file-input" />
-        <div class="transfer-actions">
-          <label for="file-input" class="btn" type="button">Dosya Seç</label>
-          <select id="target-device"></select>
-          <button id="btn-send-file" class="btn" type="button">Gönder</button>
+        <!-- Gönder bölümü: aktif transfer (gönderim/alma) sırasında gizlenir -->
+        <div id="send-section">
+          <input type="file" id="file-input" style="display:none;" />
+          <div id="send-file-info" class="muted" style="font-size:0.85rem;">Dosya seçilmedi</div>
+          <div class="transfer-actions" id="send-actions">
+            <label for="file-input" class="btn pair-file-btn" type="button">Dosya Seç</label>
+            <select id="target-device"></select>
+          </div>
         </div>
-        <div class="transfer-progress-wrap">
+
+        <!-- Gelen dosya bölümü: tekil accept / reddet / iptal -->
+        <div id="incoming-panel" style="display:none;">
+          <h3>Gelen Dosya</h3>
+          <div id="transfer-info-detail" class="muted"></div>
+          <div class="transfer-actions" id="incoming-actions">
+            <button id="transfer-accept" class="btn" type="button">Kabul Et</button>
+            <button id="transfer-reject" class="btn danger" type="button">Reddet</button>
+            <button id="transfer-cancel" class="btn danger" type="button" style="display:none;">İptal Et</button>
+          </div>
+        </div>
+
+        <!-- Tekil ilerleme çubuğu + tekil durum metni -->
+        <div class="transfer-progress-wrap" id="transfer-progress-wrap" style="display:none;">
           <div class="transfer-progress-bar" id="transfer-progress"></div>
           <div class="transfer-pct" id="transfer-pct">0%</div>
         </div>
         <div id="transfer-info" class="muted"></div>
-      </div>
-      <div class="transfer-section" id="incoming-transfer" style="display:none;">
-        <h3>Gelen Dosya</h3>
-        <div id="transfer-info-detail" class="muted"></div>
-        <div class="transfer-actions">
-          <button id="transfer-accept" class="btn" type="button">Kabul Et</button>
-          <button id="transfer-reject" class="btn danger" type="button">Reddet</button>
-        </div>
-        <div class="transfer-progress-wrap">
-          <div class="transfer-progress-bar" id="transfer-progress"></div>
-          <div class="transfer-pct" id="transfer-pct">0%</div>
-        </div>
       </div>
     </section>
 
@@ -80,6 +83,6 @@
   <!-- M3.0a: pure-JS SHA-256 + transfer state machine -->
   <script src="sha256.js"></script>
   <script src="transfer.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

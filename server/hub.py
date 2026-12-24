@@ -101,5 +101,9 @@ class Hub:
             self.remove(ws)
         return sent
 
+    async def relay_frame(self, target_device_id: str, payload: dict) -> int:
+        """M4 helper: relay transfer/ack/resume frames to target device."""
+        return await self.send_to_device(target_device_id, payload)
+
 
 hub = Hub()

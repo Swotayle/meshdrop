@@ -1,6 +1,9 @@
+import asyncio
 import base64
+import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -14,10 +17,24 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server import crypto, db, pairing
+from server import crypto, db, pairing, transcode
 from server.hub import Connection, hub
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+DOWNLOADS_DIR = Path(__file__).resolve().parent.parent / "downloads"
+PARTIAL_DIR = DOWNLOADS_DIR / ".partial"
+MAX_TRANSFER_BYTES = int(os.environ.get("MESHDROP_MAX_TRANSFER_BYTES", str(2 * 1024 * 1024 * 1024)))
+M4_RELAY_TYPES = (
+    "offer",
+    "accept",
+    "reject",
+    "chunk",
+    "complete",
+    "abort",
+    "file_ack",
+    "file_resume",
+    "file_resume_info",
+)
 PROTOCOL_NAME = b"Noise_XX_25519_ChaChaPoly_SHA256"
 
 # Canonical handshake phase enum (M2.1)
@@ -597,6 +614,165 @@ async def handle_echo(conn: Connection, msg: dict) -> None:
         await conn.send({"type": "error", "error": f"decrypt_failed: {str(e)}"})
 
 
+# ---------------------------------------------------------------- M4 transfer helpers
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _safe_transfer_id(tid: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("_", (tid or "").strip()).strip("._-")
+    if not cleaned:
+        raise ValueError("invalid transfer_id")
+    return cleaned[:128]
+
+
+def sanitize_filename(name: str) -> str:
+    """Strip path traversal, separators, and unsafe characters from filenames."""
+    raw = (name or "").replace("\\", "/")
+    base = raw.split("/")[-1]
+    base = _SAFE_NAME_RE.sub("_", base).strip().strip(".")
+    if not base or base in (".", ".."):
+        return "file.bin"
+    return base[:180]
+
+
+def safe_download_path(base_dir: Path, name: str) -> Path:
+    """Resolve `name` safely inside `base_dir` (blocks path traversal)."""
+    cleaned = sanitize_filename(name)
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / cleaned).resolve()
+    if target.parent != base_resolved:
+        raise ValueError("path traversal detected")
+    return target
+
+
+def _partial_meta_path(transfer_id: str) -> Path:
+    safe_tid = _safe_transfer_id(transfer_id)
+    PARTIAL_DIR.mkdir(parents=True, exist_ok=True)
+    return PARTIAL_DIR / f"{safe_tid}.json"
+
+
+def persist_transfer_bitmap(transfer_id: str, meta: dict) -> Path:
+    """Persist transfer metadata + received/acked chunk bitmap under downloads/.partial."""
+    path = _partial_meta_path(transfer_id)
+    payload = dict(meta)
+    payload["updated_at"] = time.time()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_transfer_bitmap(transfer_id: str) -> Optional[dict]:
+    """Load persisted transfer metadata/bitmap if present."""
+    try:
+        path = _partial_meta_path(transfer_id)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def cleanup_partial(transfer_id: str) -> int:
+    """Remove all partial artifacts (.json/.part/.tmp) for a transfer_id.
+
+    `.invalid` files are evidence of a hash-mismatch failure and must be kept
+    (never served for download, but never auto-deleted here).
+    """
+    try:
+        safe_tid = _safe_transfer_id(transfer_id)
+    except ValueError:
+        return 0
+    if not PARTIAL_DIR.exists():
+        return 0
+    removed = 0
+    for p in PARTIAL_DIR.glob(f"{safe_tid}.*"):
+        if p.name.endswith(".invalid"):
+            continue
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def cleanup_stale_partials_for_device(device_id: str) -> int:
+    """Clean up non-completed partial transfer files tied to a disconnected device."""
+    removed = 0
+    for tid, meta in list(_transfers.items()):
+        if meta.get("status") in ("completed", "invalid"):
+            continue
+        if meta.get("from_device_id") == device_id or meta.get("to_device_id") == device_id:
+            meta["status"] = "aborted"
+            removed += cleanup_partial(tid)
+    return removed
+
+
+def mark_invalid(path: Path) -> Path:
+    """Rename a failed-hash file with `.invalid` suffix so it is never served."""
+    invalid_path = path if path.name.endswith(".invalid") else path.with_name(path.name + ".invalid")
+    if path.exists():
+        path.replace(invalid_path)
+    return invalid_path
+
+
+def _run_transcode_hook_safe(final_path: Path) -> None:
+    """Schedule optional HEVC->H.264 post-process hook without failing the transfer."""
+    async def _runner() -> None:
+        try:
+            res = await transcode.transcode_hevc_to_h264_async(final_path)
+            if not res.get("ok") and not res.get("skipped"):
+                print(f"[transcode] non-fatal warning: {res.get('reason')}")
+        except Exception as e:
+            print(f"[transcode] non-fatal error: {e}")
+
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_runner())
+    except RuntimeError:
+        pass
+
+
+def finalize_verified_file(
+    transfer_id: str,
+    expected_sha256: str,
+    temp_path: Path,
+    final_name: str,
+    base_dir: Optional[Path] = None,
+) -> dict:
+    """Verify SHA-256 of `temp_path`.
+
+    - On mismatch: rename to `.invalid` (do not expose for download).
+    - On match: move atomically into `base_dir` (sanitized), clean `.partial`,
+      and trigger the optional HEVC transcode hook in the executor thread.
+    """
+    target_dir = base_dir or DOWNLOADS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not temp_path.exists():
+        return {"ok": False, "status": "missing", "path": None}
+    h = hashlib.sha256()
+    with temp_path.open("rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+    actual = h.hexdigest()
+    if expected_sha256 and actual.lower() != expected_sha256.strip().lower():
+        invalid_path = mark_invalid(temp_path)
+        cleanup_partial(transfer_id)
+        if transfer_id in _transfers:
+            _transfers[transfer_id]["status"] = "invalid"
+        return {"ok": False, "status": "invalid", "path": str(invalid_path), "sha256": actual}
+    dest = safe_download_path(target_dir, final_name)
+    temp_path.replace(dest)
+    cleanup_partial(transfer_id)
+    if transfer_id in _transfers:
+        _transfers[transfer_id]["status"] = "completed"
+    _run_transcode_hook_safe(dest)
+    return {"ok": True, "status": "completed", "path": str(dest), "sha256": actual}
+
+
 # ---------------------------------------------------------------- WebSocket
 
 
@@ -642,8 +818,8 @@ async def ws_hub(websocket: WebSocket) -> None:
             elif mtype == "echo":
                 await handle_echo(conn, msg)
 
-            elif mtype in ("offer", "accept", "reject", "chunk", "complete", "abort"):
-                # M3.0b: relay transfer frames to the target device over the encrypted WS channel.
+            elif mtype in M4_RELAY_TYPES:
+                # M3/M4: relay transfer + ack/resume frames to the target device over WS.
                 if not conn.device_id:
                     await conn.send({"type": "error", "error": "not_hello_first"})
                     continue
@@ -651,26 +827,72 @@ async def ws_hub(websocket: WebSocket) -> None:
                 if not target:
                     await conn.send({"type": "error", "error": "missing_to_device_id"})
                     continue
-                if mtype == "offer":
-                    tid = msg.get("transfer_id")
-                    if tid:
-                        _transfers[tid] = {
-                            "transfer_id": tid,
-                            "file_name": msg.get("file_name"),
-                            "file_size": msg.get("file_size"),
-                            "status": "offered",
-                            "from_device_id": conn.device_id,
-                            "to_device_id": target,
-                            "ts": msg.get("ts"),
-                        }
-                sent = await hub.send_to_device(target, msg)
+                tid = msg.get("transfer_id")
+                if mtype == "offer" and tid:
+                    raw_size = msg.get("file_size") or 0
+                    if raw_size and int(raw_size) > MAX_TRANSFER_BYTES:
+                        await conn.send(
+                            {
+                                "type": "error",
+                                "error": "file_too_large",
+                                "transfer_id": tid,
+                                "max_bytes": MAX_TRANSFER_BYTES,
+                            }
+                        )
+                        continue
+                    safe_name = sanitize_filename(msg.get("file_name") or "file.bin")
+                    msg["file_name"] = safe_name
+                    meta = {
+                        "transfer_id": tid,
+                        "file_name": safe_name,
+                        "file_size": raw_size,
+                        "chunk_count": int(msg.get("chunk_count") or 0),
+                        "sha256": msg.get("sha256"),
+                        "supports": msg.get("supports") or [],
+                        "status": "offered",
+                        "bitmap": [],
+                        "from_device_id": conn.device_id,
+                        "to_device_id": target,
+                        "ts": msg.get("ts"),
+                    }
+                    _transfers[tid] = meta
+                    try:
+                        persist_transfer_bitmap(tid, meta)
+                    except (OSError, ValueError):
+                        pass
+                elif mtype == "accept" and tid and tid in _transfers:
+                    _transfers[tid]["status"] = "transferring"
+                    try:
+                        persist_transfer_bitmap(tid, _transfers[tid])
+                    except (OSError, ValueError):
+                        pass
+                elif mtype == "file_ack" and tid and tid in _transfers:
+                    idx = msg.get("index")
+                    if isinstance(idx, int) and idx >= 0:
+                        bm = _transfers[tid].setdefault("bitmap", [])
+                        if idx not in bm:
+                            bm.append(idx)
+                        try:
+                            persist_transfer_bitmap(tid, _transfers[tid])
+                        except (OSError, ValueError):
+                            pass
+                elif mtype in ("reject", "abort") and tid:
+                    if tid in _transfers:
+                        _transfers[tid]["status"] = "aborted"
+                    cleanup_partial(tid)
+                elif mtype == "complete" and tid:
+                    if tid in _transfers:
+                        _transfers[tid]["status"] = "completed"
+                    cleanup_partial(tid)
+
+                sent = await hub.relay_frame(target, msg)
                 if sent == 0:
                     await conn.send(
                         {
                             "type": "error",
                             "error": "target_offline",
                             "to_device_id": target,
-                            "transfer_id": msg.get("transfer_id"),
+                            "transfer_id": tid,
                             "frame_type": mtype,
                         }
                     )
@@ -689,6 +911,7 @@ async def ws_hub(websocket: WebSocket) -> None:
     finally:
         hub.remove(websocket)
         if conn.device_id:
+            cleanup_stale_partials_for_device(conn.device_id)
             # Phone went offline: broadcast presence (device stays in registry)
             await hub.broadcast(_presence_payload())
             print(f"[ws] offline: {conn.name} ({conn.device_id})")
