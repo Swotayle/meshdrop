@@ -1,68 +1,68 @@
 # MeshDrop
 
-### Yerel ağda telefon ve bilgisayar arasında dosya paylaşımı
+### Local file sharing between your phone and computer
 
-MeshDrop, aynı yerel ağdaki cihazlar arasında tarayıcı üzerinden dosya aktarmak için geliştirilmiş hafif bir paylaşım uygulamasıdır. Bilgisayarda çalışan FastAPI sunucusu, PC paneli ile telefon arayüzünü WebSocket üzerinden buluşturur.
+MeshDrop is a lightweight app for transferring files between devices on the same local network through a web browser. A FastAPI server running on the computer connects the PC dashboard and the phone interface over WebSocket.
 
-## Ekran görüntüleri
+## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/meshdrop-transfer-progress.png" width="350" alt="MeshDrop'ta gelen video aktarımının ilerlemesi" />
-  <img src="docs/screenshots/meshdrop-connected.png" width="350" alt="MeshDrop PC panelinin bağlı durumu ve cihaz seçimi" />
+  <img src="docs/screenshots/meshdrop-transfer-progress.png" width="350" alt="Incoming video transfer progress in MeshDrop" />
+  <img src="docs/screenshots/meshdrop-connected.png" width="350" alt="Connected MeshDrop PC dashboard and device selection" />
 </p>
 
-Görüntülerdeki eşleşme QR kodu, 6 haneli kod ve yerel IP paylaşım öncesinde bulanıklaştırılmıştır.
+The pairing QR code, six-digit code, and local IP have been blurred in these screenshots.
 
-## Özellikler
+## Features
 
-- QR kodu veya süreli altı haneli kodla cihaz eşleştirme.
-- Eşleşme akışında Noise XX el sıkışması, karşılaştırılabilir güvenlik kodu (SAS) ve TOFU anahtar sabitleme.
-- Gelen aktarım için açık **Kabul Et / Reddet** adımı.
-- Dosya ve klasörleri toplu gönderme; klasör yapısını koruyan göreli yollar.
-- Parçalı aktarım, SHA-256 bütünlük kontrolü, ACK penceresi ve bağlantı geri geldiğinde devam etme.
-- PC ve mobil tarayıcı için ayrı arayüzler; bağlantı kopmalarında otomatik yeniden bağlanma.
+- Pair devices with a QR code or a time-limited six-digit code.
+- Use a Noise XX handshake, a Short Authentication String (SAS), and TOFU key pinning during pairing.
+- Require an explicit **Accept / Reject** decision for incoming transfers.
+- Send files and folders in batches while preserving folder structure with relative paths.
+- Use chunked transfers, SHA-256 integrity checks, an ACK window, and resume after a connection returns.
+- Use separate interfaces for PC and mobile browsers, with automatic reconnection after disconnects.
 
-## Hızlı başlangıç
+## Quick start
 
 ### Windows
 
-Proje klasöründe sunucuyu başlat:
+Start the server from the project directory:
 
 ```bat
 .\start.bat
 ```
 
-İlk çalıştırmada betik sanal ortamı ve `requirements.txt` içindeki paketleri hazırlar, ardından sunucuyu `8765` portunda başlatır.
+On the first run, the script creates a virtual environment, installs the packages listed in `requirements.txt`, and starts the server on port `8765`.
 
-### Cihazları bağlama
+### Connect devices
 
-1. Bilgisayarda `http://127.0.0.1:8765` adresini aç.
-2. Telefonu aynı yerel ağa bağla ve sunucu konsolunda gösterilen PC adresini telefon tarayıcısında aç: `http://<PC-LAN-IP>:8765`.
-3. PC panelindeki QR kodunu okut veya süreli eşleşme kodunu gir.
-4. Hedef cihazı seçip dosya ya da klasör gönder. Alıcı ekranda gelen aktarımı kabul edebilir veya reddedebilir.
+1. On the computer, open `http://127.0.0.1:8765`.
+2. Connect the phone to the same local network and open the PC address shown in the server console: `http://<PC-LAN-IP>:8765`.
+3. Scan the QR code on the PC dashboard or enter the time-limited pairing code.
+4. Select a target device and send a file or folder. The recipient can accept or reject the incoming transfer.
 
-Windows Güvenlik Duvarı bağlantıyı engelliyorsa, ağ profilini kontrol ederek isteğe bağlı kural betiğini çalıştırabilirsin:
+If Windows Firewall blocks the connection, check the network profile. You can optionally run the firewall rule script:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\firewall.ps1
 ```
 
-## Proje yapısı
+## Project structure
 
-| Yol | İçerik |
+| Path | Contents |
 |---|---|
-| `server/` | FastAPI uygulaması, WebSocket hub'ı, eşleştirme ve aktarım yardımcıları |
-| `web/` | PC paneli, telefon arayüzü ve tarayıcıdaki aktarım kodu |
-| `protocol/` | Protokol test vektörleri |
-| `tests/` | Protokol, aktarım ve sunucu testleri |
-| `docs/` | Teknik özellikler, plan ve tehdit modeli |
+| `server/` | FastAPI app, WebSocket hub, pairing, and transfer helpers |
+| `web/` | PC dashboard, phone interface, and browser transfer code |
+| `protocol/` | Protocol test vectors |
+| `tests/` | Protocol, transfer, and server tests |
+| `docs/` | Technical details, plan, and threat model |
 
-## Testler
+## Tests
 
 ```powershell
 .\venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --ignore=tests\ws_reset_test.py
 ```
 
-## Güvenlik notu
+## Security note
 
-Eşleşme QR kodu ve kodu erişim bilgisi gibi değerlendir; etkin kodları veya QR görüntülerini herkese açık yerde paylaşma. Eşleştirme ekranındaki güvenlik kodunu iki cihazda karşılaştır. Ayrıntılar için [tehdit modeline](docs/THREAT_MODEL.md) ve [protokol açıklamasına](docs/SPEC.md) bak.
+Treat pairing QR codes and pairing codes like access credentials. Do not share active codes or QR images publicly. Compare the security code shown on both devices during pairing. See the [threat model](docs/THREAT_MODEL.md) and [protocol overview](docs/SPEC.md) for details.
